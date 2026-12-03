@@ -11,14 +11,13 @@ from src.ui import (
     sidebar_nav, sidebar_footer, action_bar, start_value,
 )
 from src.asset_data import ASSETS, ASSET_LABELS, ASSET_SHORT, ASSET_ICONS, COLORS, style_change_cols, blank_missing
-import src.excel_export as _xl
 from src.mf_page import load_mf_history, CATEGORIES
 from src.period_picker import period_selector
 from src.strategies import (
     STRATEGIES, REBAL_FREQ, DIFF_REBAL_FREQ, LOOKBACK_OPTIONS,
     build_rebalance_dates, simulate_portfolio, simulate_buy_hold, build_diff_schedule,
 )
-from src.excel_export import build_investment_workbook
+from src.ledger_export import build_ledger_workbook
 
 
 def _extend_lookbacks(options):
@@ -54,8 +53,6 @@ def _register_fund(key, fund, i):
     ASSET_LABELS[key] = f"💼 {fund}"
     ASSET_ICONS[key] = "💼"
     COLORS[key] = _MF_COLORS[i % len(_MF_COLORS)]
-    if isinstance(getattr(_xl, "ASSET_SHORT", None), dict):
-        _xl.ASSET_SHORT[key] = fund
 
 
 def _with_mutual_funds(asset_dfs):
@@ -336,25 +333,21 @@ def render_investment_page(asset_dfs, fetch_errors):
     # ---------------- Extras behind buttons ----------------
     section("Data & more", "The asset-wise table and every rebalance, when you need them", "📥", AMBER)
     on = action_bar(toggles=[("📋 Asset-wise breakdown", "inv_show_breakdown"), ("🧾 Rebalance log", "inv_show_log"),
-                             ("📊 Excel workbook (all steps)", "inv_show_excel")])
+                             ("📊 Excel ledger", "inv_show_excel")])
     if on["inv_show_excel"]:
-        # ---------------- Full step-by-step Excel workbook ----------------
-        section("Excel workbook", "Every step as a live Excel formula: inputs → prices → buys / rebalances → "
-                "daily value → result → comparison", "📊", EMERALD)
-        with st.spinner("Building the Excel workbook..."):
-            xlsx = build_investment_workbook(
-                mode, prices, schedule, {n: weights[n] for n in used}, w0, total_amount, decisions,
-                freq_label, lookback_label, start_date, end_date)
-        note("The first sheet, <b>All Steps</b>, has everything on one page: your inputs → result vs Buy & Hold → "
-             "comparison with 100% in one asset → asset-wise breakdown → prices on every rebalance day → "
-             "<b>every buy / rebalance worked out step by step</b> (prices, units, values, target, buy / sell, "
-             "units after, cash check). The other sheets hold the detail (daily prices, daily values). "
-             "Change the amount or weights in the yellow cells of <b>Inputs</b> and everything recalculates.",
+        # ---------------- Excel in the SmartSwitch ledger format ----------------
+        section("Excel ledger", "One row per trade, in the SmartSwitch ledger format: NSE CODE · Google Code · "
+                "Strategy Type · Strategy Name · Date · Trade Type · Price · Qty · WTG · Value · Ledger", "📊", EMERALD)
+        x1, x2 = st.columns(2)
+        x1.text_input("Strategy Type (column C)", value="MF", key="inv_ledger_type")
+        x2.text_input("Strategy Name (column D)", value="SmartSwitch", key="inv_ledger_name")
+        note("First row: the cash comes in (CASH · SELL). Then one <b>BUY</b> row per asset. On every rebalance "
+             "each holding is <b>SOLD</b> in full and <b>BOUGHT</b> back with the new weight. On the last day "
+             "everything is sold, so the last <b>Ledger</b> number is the end value shown above. "
+             "Value = −Price × Qty and Ledger = previous Ledger + Value are live Excel formulas.",
              EMERALD, "📊")
-        st.download_button("⬇️  Download full calculation (Excel)", xlsx,
-                           file_name=f"calculated_investment_{mode}_{start_date:%Y%m%d}_{end_date:%Y%m%d}.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           type="primary", key="inv_xlsx_download")
+        _ledger_download(trade_log, prices, total_amount, used, mode, start_date, end_date,
+                         "⬇️  Download ledger (Excel)", "inv_xlsx_download", primary=True)
     if on["inv_show_breakdown"]:
         # ---------------- Breakdown table ----------------
         section("Asset-wise breakdown", "Net invested = money put in minus money taken out at rebalances", "📋",
@@ -381,6 +374,17 @@ def render_investment_page(asset_dfs, fetch_errors):
             _render_weight_decisions(decisions, lookback_label)
         _render_rebalance_data(schedule, trade_log, used, prices, units_df, values, current,
                                start_date, end_date, decisions, lookback_label)
+
+
+def _ledger_download(trade_log, prices, amount, used, mode, start_date, end_date, label, key, primary=False):
+    """Download button for the Excel in the SmartSwitch ledger format (used by every download on this page)."""
+    xlsx = build_ledger_workbook(trade_log, prices, amount, {n: ASSET_SHORT[n] for n in used},
+                                 st.session_state.get("inv_ledger_type", "MF") or "MF",
+                                 st.session_state.get("inv_ledger_name", "SmartSwitch") or "SmartSwitch",
+                                 st.session_state.get("invest_mf_plan", "Regular"))
+    st.download_button(label, xlsx, file_name=f"ledger_{mode}_{start_date:%Y%m%d}_{end_date:%Y%m%d}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       type="primary" if primary else "secondary", key=key)
 
 
 def _result_cards(invested, current, profit, ret_pct, cagr, years, max_dd, accent):
@@ -493,5 +497,6 @@ def _render_rebalance_data(schedule, trade_log, used, prices, units_df, values, 
         st.caption(f"**Prev Price** = the asset's price {lookback_label} before that date (on the *Compare From* "
                    "date). **Change vs Prev** = % growth from Prev Price to Price. Rank 1 = highest growth.")
     st.dataframe(blank_missing(reb)[0], width="stretch", height=340, hide_index=True)
-    st.download_button("⬇️  Download rebalance log (CSV)", reb.to_csv(index=False).encode('utf-8-sig'),
-                       file_name=f"rebalance_data_{start_date:%Y%m%d}_{end_date:%Y%m%d}.csv", mime="text/csv")
+    _ledger_download(trade_log, prices, trade_log['Portfolio Value (₹)'].iloc[0], used,
+                     st.session_state.get("invest_mode", "diff"), start_date, end_date,
+                     "⬇️  Download rebalance log (Excel ledger)", "inv_log_download")
