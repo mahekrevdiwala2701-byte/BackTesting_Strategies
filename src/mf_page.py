@@ -273,10 +273,10 @@ def _line_chart(main: str, m: pd.DataFrame, metric: str, title: str, color: str,
         chart(fig, key=key)
 
 
-def render_ir_sheet(ir_all: pd.DataFrame, source: str, err, fund: str, d_from, d_to,
+def render_ir_sheet(ir_all: pd.DataFrame, source: str, err, fund: str,
                     category: str = DEFAULT_IR_CATEGORY, tab: str = DEFAULT_IR_TAB):
     """Information ratio section (first on the page): ONLY the "Info. ratio" column (K) of the scheme's tab,
-    exactly as the sheet shows it. Returns the IR rows inside the dates picked."""
+    exactly as the sheet shows it (table + CSV). Returns the full IR history."""
     link = ir_sheet_link(category, tab)
     section("Information ratio",
             f"The “IR” column of the {category} IR Google Sheet, tab “{tab}” (1-year rolling, vs NIFTY 50)",
@@ -290,23 +290,8 @@ def render_ir_sheet(ir_all: pd.DataFrame, source: str, err, fund: str, d_from, d
         note(f"The <a href='{link}' target='_blank'>IR sheet</a> couldn't be reached ({html.escape(str(err))}); "
              f"showing the {'last copy downloaded' if source == 'saved' else f'backup file {backup}'}.",
              AMBER, "⚠️")
-    # Full history from the sheet, exactly like the sheet's own chart (the page's date filter is NOT applied here)
+    # Full history from the sheet
     v = ir_all["Information ratio"].dropna().sort_index()
-    fig = go.Figure(go.Scatter(x=v.index, y=v, mode="lines", name="Info. ratio",
-                               line=dict(color="#4285F4", width=1.6),
-                               hovertemplate="%{x|%d-%m-%Y}<br><b>Info. ratio %{y:.8f}</b><extra></extra>"))
-    fig.add_hline(y=0, line_color="#000000", line_width=1)
-    fig.update_layout(**PLOT_LAYOUT)
-    fig.update_layout(height=460, showlegend=False, hovermode="x unified",
-                      title=f"{fund}: Info. ratio ({v.index[0]:%d %b %Y} – {v.index[-1]:%d %b %Y})",
-                      plot_bgcolor="#FFFFFF",
-                      yaxis=dict(title="Info. ratio", showgrid=True, gridcolor="#D9D9D9", zeroline=False,
-                                 dtick=100),
-                      xaxis=dict(showgrid=False, rangeslider=dict(visible=True, thickness=0.05)))
-    with panel():
-        chart(fig, key="mf_ir_sheet_line")
-    st.caption("Full history of the sheet's IR column (K). Drag the slider under the chart to zoom.")
-
     table = pd.DataFrame({"Date": v.index.date, "Info. ratio": v.to_numpy()})
     with panel():
         st.dataframe(table, hide_index=True, width="stretch", height=420,
@@ -474,23 +459,6 @@ def render_ir_recovery(ir: pd.DataFrame, fund: str):
     st.caption(f"🟥 Red = IR falling below {level:.2f} down to its lowest point. "
                f"🟩 Green = climbing back to {level:.2f}. Red dot = lowest IR of each dip.")
 
-    # bar chart: how long each dip lasted
-    lab = [f"{r['Below from']:%d %b %Y}" for _, r in d.iterrows()]
-    bars = go.Figure()
-    bars.add_trace(go.Bar(x=lab, y=d["Days falling"], name="Falling (days)", marker_color=hex_rgba(_FALL_C, 0.75)))
-    bars.add_trace(go.Bar(x=lab, y=d["Days to recover"], name="Recovering (days)",
-                          marker_color=[hex_rgba(_RISE_C, 0.8) if ok else hex_rgba(AMBER, 0.8)
-                                        for ok in d["Recovered"]],
-                          text=[_span(w, ok) for w, ok in zip(d["Days below"], d["Recovered"])],
-                          textposition="outside", cliponaxis=False))
-    bars.update_layout(**PLOT_LAYOUT, barmode="stack", height=320, yaxis=dict(title="Days below the level"),
-                       xaxis=dict(type="category"), legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-                       margin=dict(l=12, r=12, t=40, b=12))
-    with panel():
-        chart(bars, key="mf_ir_rec_bars")
-    st.caption("Each bar = one dip, named by the day it started. Total height = days below the level; "
-               "green part = days from the lowest point back to the level (amber = not back yet).")
-
     view = pd.DataFrame({
         "Below from": d["Below from"].dt.date, "Lowest on": d["Lowest on"].dt.date, "Lowest IR": d["Lowest IR"],
         "Back above on": [x.date() if ok else None for x, ok in zip(d["Back on"], d["Recovered"])],
@@ -508,36 +476,15 @@ def render_ir_recovery(ir: pd.DataFrame, fund: str):
 
 
 # ---------------------------------------------------------
-# 4) BUY / SELL signals at the mean ± σ limits, and a PROOF test: were they right?
-#
-#    The signal (can be followed live, nothing from the future is used):
-#      BUY  = the day the IR drops BELOW the lower limit   mean − 1.3σ  (SIGNAL_SD)
-#      SELL = the day the IR rises ABOVE the upper limit   mean + 1.3σ
-#      One signal per dip / peak: after a BUY, the next BUY needs the IR to get back above the mean first
-#      (and the same for SELL, below the mean). "Confirmed" mode waits for the IR to come back inside the limit.
-#    Limits "Only data known on that day" (walk-forward) = mean / σ of the IR from the start up to that day
-#      (needs 2 years first), so each signal uses exactly what you would have known then.
-#      "Full history (as in the sheet)" = the sheet's one mean / σ for every day (uses future data in the past).
-#
-#    The proof:
-#      a BUY is RIGHT if, N months later, the fund's NAV is higher (or: the fund beat Nifty 50);
-#      a SELL is RIGHT if, N months later, the NAV is lower (or: the fund did worse than Nifty 50).
-#      Compared with ALL days: if the signals were no better than picking days at random, the system has no edge.
-#      Random-days test: pick the same number of random days 5,000 times; how often do they do as well?
+# Signal helpers used by the multi-scheme BUY / SELL section at the top of the page:
+#   BUY = the IR crosses below the lower limit, SELL = crosses above the upper limit
+#   (one signal per dip / peak, re-armed when the IR gets back to the mean).
+#   Proof: a BUY is right if, N months later, the NAV is higher (or the fund beat Nifty 50);
+#   a SELL is right if it is lower. Random-days test: how often do random days do as well?
 # ---------------------------------------------------------
-LIMIT_MODES = ["Only data known on that day", "Full history (as in the sheet)"]
-SIGNAL_SD = 1.3                                            # BUY below mean − 1.3σ, SELL above mean + 1.3σ
 SIGNAL_DAYS = ["Crosses the limit", "Confirmed (back inside)"]
 HORIZONS = {"3 months": 3, "6 months": 6, "1 year": 12, "2 years": 24}
 RIGHT_MODES = ["NAV moved the right way", "Fund vs Nifty 50 moved the right way"]
-WALK_MIN_DAYS = 504                                        # 2 years of IR before the first walk-forward limit
-
-
-def ir_limits(v: pd.Series, mode: str) -> tuple:
-    """(mean, σ) series for every day."""
-    if mode == LIMIT_MODES[0]:
-        return v.expanding(WALK_MIN_DAYS).mean(), v.expanding(WALK_MIN_DAYS).std()
-    return pd.Series(v.mean(), index=v.index), pd.Series(v.std(), index=v.index)
 
 
 def limit_signals(v: pd.Series, lo: pd.Series, hi: pd.Series, mid: pd.Series, confirmed: bool = False) -> list:
@@ -601,219 +548,13 @@ def random_days_test(pool: np.ndarray, value: float, n: int, higher_is_better: b
     return float(((means >= value) if higher_is_better else (means <= value)).mean() * 100)
 
 
-def render_band_signals(ir: pd.DataFrame, fund: str):
-    section("Buy / sell signals & proof",
-            f"BUY when the IR drops below mean − {SIGNAL_SD:g}σ, SELL when it rises above mean + {SIGNAL_SD:g}σ; "
-            "then check: was it right?", "🚦", INDIGO)
-    v = ir["Information ratio"].dropna().sort_index()
-    nav = (ir["NAV"] if "NAV" in ir else pd.Series(np.nan, index=v.index)).dropna()
-    nifty = (ir["Nifty"] if "Nifty" in ir else pd.Series(np.nan, index=v.index)).dropna()
-    if nav.empty:
-        note("No NAV in the IR sheet (column B), so the signals can't be checked.", AMBER, "⚠️")
-        return
-
-    levels = [SIGNAL_SD]                                     # only the ±1.3σ limit is shown
-    c3, c4 = st.columns(2, vertical_alignment="bottom")
-    lim_mode = c3.selectbox("Mean & σ from", LIMIT_MODES, index=1, key="mf_sig_lim",
-                            help="Only data known on that day = an honest test (walk-forward). "
-                                 "Full history = the sheet's single mean / σ, which already knows the future.")
-    sig_day = c4.selectbox("Signal on", SIGNAL_DAYS, index=0, key="mf_sig_day",
-                           help="Crosses the limit = the first day past it. Confirmed = the first day the IR "
-                                "comes back inside the limit (later, but the turn has started).")
-    c5, c6, _ = st.columns([1, 1.4, 1.6], vertical_alignment="bottom")
-    horizon = c5.selectbox("Check the result after", list(HORIZONS), index=2, key="mf_sig_h")
-    right_mode = c6.selectbox("“Right” means", RIGHT_MODES, index=0, key="mf_sig_right",
-                              help="NAV: BUY right if the NAV is higher N months later, SELL right if lower. "
-                                   "Fund vs Nifty: BUY right if the fund beat Nifty 50 over those months, "
-                                   "SELL right if it did worse.")
-    months = HORIZONS[horizon]
-    vs_nifty = right_mode == RIGHT_MODES[1]
-    if vs_nifty and nifty.empty:
-        note("No Nifty 50 prices in the IR sheet (column C); using the NAV instead.", AMBER, "⚠️")
-        vs_nifty = False
-
-    mu, sd = ir_limits(v, lim_mode)
-    parts = []
-    for lv in levels:
-        lo_l, hi_l = mu - lv * sd, mu + lv * sd
-        raw = limit_signals(v, lo_l, hi_l, mu, sig_day == SIGNAL_DAYS[1])
-        parts.append(pd.DataFrame({"Side": [k for k, _ in raw], "Level": lv,
-                                   "Date": v.index[[i for _, i in raw]],
-                                   "Limit": [lo_l.iloc[i] if k == "BUY" else hi_l.iloc[i] for k, i in raw]}))
-    sig = pd.concat(parts, ignore_index=True).sort_values(["Date", "Level"]).reset_index(drop=True)
-    sig["Date"] = pd.to_datetime(sig["Date"])
-    sig["Signal"] = [f"{k} {lv:g}σ" for k, lv in zip(sig["Side"], sig["Level"])]
-    sig["IR"] = v.reindex(sig["Date"]).to_numpy()
-    sig["NAV"] = nav.reindex(sig["Date"], method="ffill").to_numpy()
-    for h, m in HORIZONS.items():
-        sig[f"NAV after {h} (%)"] = forward_return(nav, sig["Date"], m)
-    fwd = forward_return(nav, sig["Date"], months)
-    if vs_nifty:
-        fwd = fwd - forward_return(nifty, sig["Date"], months)
-    sig["Checked (%)"] = fwd
-    is_buy = (sig["Side"] == "BUY").to_numpy()
-    sig["Right"] = np.where(np.isnan(fwd), np.nan, np.where(is_buy, fwd > 0, fwd < 0))
-
-    # all days from the first possible signal: the "random" comparison
-    first = mu.first_valid_index()
-    days = v.index[v.index >= first]
-    pool = forward_return(nav, days, months)
-    if vs_nifty:
-        pool = pool - forward_return(nifty, days, months)
-
-    # ---------------- chart: middle mean line + a limit line for every level, IR on top ----------------
-    fig = go.Figure()
-    top = max(levels)
-    shade = lambda i: 0.05 + 0.07 * i                       # deeper zone = darker shade
-    for side, col, sign in (("SELL", _SELL_C, 1), ("BUY", _BUY_C, -1)):
-        lines = [mu] + [mu + sign * lv * sd for lv in levels]
-        for i, (y, lv) in enumerate(zip(lines, [0.0] + levels)):
-            fig.add_trace(go.Scatter(
-                x=v.index, y=y.round(3), mode="lines", hoverinfo="skip",
-                fill="tonexty" if i else None, fillcolor=hex_rgba(col, shade(i - 1)) if i else None,
-                line=dict(color=col if i else VIOLET, width=(1.2 + 0.6 * i) if i else 0.1,
-                          dash="dash" if i else "solid")))
-            if i:
-                yy = y.dropna()
-                fig.add_annotation(x=yy.index[-1], y=yy.iloc[-1], xanchor="left", showarrow=False,
-                                   text=f"<b>{'+' if sign > 0 else '−'}{lv:g}σ {yy.iloc[-1]:.1f} → {side} {lv:g}σ</b>",
-                                   font=dict(color=col, size=11))
-    fig.add_trace(go.Scatter(x=v.index, y=mu.round(3), mode="lines", hoverinfo="skip",
-                             line=dict(color=VIOLET, width=2.6)))
-    fig.add_annotation(x=mu.dropna().index[-1], y=mu.dropna().iloc[-1], xanchor="left", showarrow=False,
-                       text=f"<b>Mean {mu.dropna().iloc[-1]:.1f}</b>", font=dict(color=VIOLET, size=12))
-    fig.add_trace(go.Scatter(x=v.index, y=v.round(3), mode="lines", name="Info. ratio",
-                             line=dict(color="#1F2937", width=1.3),
-                             customdata=np.stack([mu.round(2), sd.round(2)], axis=1),
-                             hovertemplate="%{x|%d %b %Y}<br><b>IR %{y:.2f}</b><br>mean %{customdata[0]} · "
-                                           "σ %{customdata[1]}<extra></extra>"))
-    fig.add_hline(y=0, line_color="#000000", line_width=0.6, opacity=0.5)
-    for side, col, sym, pos in (("BUY", _BUY_C, "triangle-up", "bottom center"),
-                                ("SELL", _SELL_C, "triangle-down", "top center")):
-        t = sig[sig["Side"] == side]
-        if t.empty:
-            continue
-        mark = ["✓" if r == 1 else "✗" if r == 0 else "…" for r in t["Right"]]
-        fig.add_trace(go.Scatter(
-            x=t["Date"], y=t["IR"], mode="markers+text", textposition=pos,
-            text=[f"{side} {m}" for m in mark],
-            textfont=dict(color=col, size=11, family="Arial Black"), showlegend=False,
-            marker=dict(symbol=sym, size=[17 + 6 * levels.index(lv) for lv in t["Level"]],
-                        line=dict(color=col, width=2), color=[col if r == 1 else "#FFFFFF" for r in t["Right"]]),
-            customdata=np.stack([t["Signal"], t["NAV"].round(2),
-                                 [f"{x:+.1f}%" if pd.notna(x) else "not known yet" for x in t["Checked (%)"]], mark],
-                                axis=1),
-            hovertemplate="<b>%{customdata[0]} %{customdata[3]}</b> %{x|%d %b %Y}<br>IR %{y:.2f} · NAV ₹%{customdata[1]}"
-                          f"<br>{'fund − Nifty' if vs_nifty else 'NAV'} after {horizon}: %{{customdata[2]}}"
-                          "<extra></extra>"))
-    fig.update_layout(**PLOT_LAYOUT)
-    fig.update_layout(height=580, hovermode="closest", plot_bgcolor="#FFFFFF", showlegend=False,
-                      title=f"{fund}: Info. ratio · mean with ± {', '.join(f'{x:g}' for x in levels)}σ limits",
-                      yaxis=dict(title="Info. ratio", gridcolor="#EEEEEE",
-                                 range=[min(v.min(), (mu - top * sd).min()) - 15, max(v.max(), (mu + top * sd).max()) + 20]),
-                      xaxis=dict(showgrid=False, rangeslider=dict(visible=True, thickness=0.05)),
-                      margin=dict(l=12, r=170, t=50, b=12))
-    with panel():
-        chart(fig, key="mf_sig_chart")
-    st.caption(f"▲ BUY when the IR crosses below mean − {SIGNAL_SD:g}σ, ▼ SELL when it crosses above "
-               f"mean + {SIGNAL_SD:g}σ (one signal per dip / peak). "
-               f"Filled marker = ✓ right, hollow = ✗ wrong, “…” = less than {horizon} ago, not known yet. "
-               + ("The limit lines move: each day they use only the IR up to that day."
-                  if lim_mode == LIMIT_MODES[0] else
-                  "⚠️ One mean / σ from the whole history: early signals used numbers nobody knew then."))
-
-    # ---------------- scorecard ----------------
-    what = "fund − Nifty" if vs_nifty else "NAV"
-    rows = []
-    for side, lv in [(sd_, lv) for sd_ in ("BUY", "SELL") for lv in levels]:
-        good_up = side == "BUY"
-        kind = f"{side} {lv:g}σ"
-        t = sig[(sig["Signal"] == kind) & sig["Checked (%)"].notna()]
-        avg = t["Checked (%)"].mean() if len(t) else np.nan
-        base_hit = np.nanmean(pool > 0 if good_up else pool < 0) * 100
-        rows.append({
-            "Signal": f"{'▲' if good_up else '▼'} {kind}",
-            "Signals": int((sig["Signal"] == kind).sum()), "Checked": len(t),
-            "Right": int(t["Right"].sum()) if len(t) else 0,
-            "Hit rate": t["Right"].mean() * 100 if len(t) else np.nan,
-            "Hit rate, any day": base_hit,
-            f"Avg {what} after signal": avg,
-            f"Avg {what}, any day": np.nanmean(pool),
-            "Random days as good": random_days_test(pool, avg, len(t), good_up),
-        })
-    card = pd.DataFrame(rows)
-    with panel():
-        st.markdown(f"**Scorecard: {what} change {horizon} after each signal**")
-        st.dataframe(card.style.format({"Hit rate": "{:.0f}%", "Hit rate, any day": "{:.0f}%",
-                                        f"Avg {what} after signal": "{:+.1f}%", f"Avg {what}, any day": "{:+.1f}%",
-                                        "Random days as good": "{:.0f}%"}, na_rep="—"),
-                     hide_index=True, width="stretch")
-    verdicts = []
-    for _, r in card.iterrows():
-        k = r["Signal"]
-        if r["Checked"] == 0:
-            verdicts.append(f"{k}: no signal is {horizon} old yet.")
-            continue
-        p = r["Random days as good"]
-        edge = "an edge" if pd.notna(p) and p <= 10 else "maybe a small edge" if pd.notna(p) and p <= 25 else "no clear edge"
-        verdicts.append(f"<b>{k}</b>: right {r['Right']} of {r['Checked']} ({r['Hit rate']:.0f}%) vs "
-                        f"{r['Hit rate, any day']:.0f}% on any day; {p:.0f}% of random picks did as well → <b>{edge}</b>.")
-    few = card["Checked"].max() < 20
-    note("<br>".join(verdicts) + ("<br>Only a few signals: one or two trades change these numbers a lot. "
-                                   "Treat it as a hint, not proof, until there are 20 or more." if few else ""),
-         EMERALD if all("an edge" in x for x in verdicts) else AMBER, "🧪")
-
-    # ---------------- today ----------------
-    now = v.iloc[-1]
-    mu_now, sd_now = mu.dropna().iloc[-1], sd.dropna().iloc[-1]
-    last = sig.iloc[-1] if len(sig) else None
-    pos = (now - mu_now) / sd_now
-    cards = [dict(label="IR now", value=f"{now:.2f}", delta=f"{pos:+.2f}σ from the mean ({mu_now:.1f})",
-                  icon="📍", accent=VIOLET)]
-    for lv in levels:
-        cards.append(dict(label=f"BUY {lv:g}σ below", value=f"{mu_now - lv * sd_now:.1f}",
-                          delta="hit" if now < mu_now - lv * sd_now else f"{now - (mu_now - lv * sd_now):.1f} away",
-                          tone="good", icon="▲", accent=GOOD))
-    for lv in levels:
-        cards.append(dict(label=f"SELL {lv:g}σ above", value=f"{mu_now + lv * sd_now:.1f}",
-                          delta="hit" if now > mu_now + lv * sd_now else f"{mu_now + lv * sd_now - now:.1f} away",
-                          tone="bad", icon="▼", accent=BAD))
-    cards.append(dict(label="Last signal", value=last["Signal"] if last is not None else "—",
-                      delta=f"{last['Date']:%d %b %Y}" if last is not None else None,
-                      tone="good" if last is not None and last["Side"] == "BUY" else "bad", icon="🚦", accent=EMERALD))
-    for i in range(0, len(cards), 4):
-        kpi_row(cards[i:i + 4])
-
-    # ---------------- every signal ----------------
-    view = pd.DataFrame({
-        "Signal": [("▲ " if k == "BUY" else "▼ ") + x for k, x in zip(sig["Side"], sig["Signal"])],
-        "Date": sig["Date"].dt.date,
-        "IR": sig["IR"], "Limit": sig["Limit"], "NAV": sig["NAV"],
-        **{f"NAV after {h}": sig[f"NAV after {h} (%)"] for h in HORIZONS},
-        f"Checked: {what} after {horizon}": sig["Checked (%)"],
-        "Result": ["✓ right" if r == 1 else "✗ wrong" if r == 0 else "… not yet" for r in sig["Right"]],
-    }).iloc[::-1]
-    pct = {c: "{:+.1f}%" for c in view.columns if "after" in c}
-    with panel():
-        st.dataframe(view.style.format({"IR": "{:.2f}", "Limit": "{:.2f}", "NAV": "₹{:.2f}", **pct}, na_rep="—")
-                     .map(lambda s: f"color:{_BUY_C};font-weight:700" if "BUY" in str(s) or "✓" in str(s)
-                          else f"color:{_SELL_C};font-weight:700" if "SELL" in str(s) or "✗" in str(s) else "",
-                          subset=["Signal", "Result"]),
-                     hide_index=True, width="stretch",
-                     column_config={"Date": st.column_config.DateColumn(format="DD-MM-YYYY")})
-    st.download_button("⬇️  Download signals & results (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
-                       file_name=f"{_slug(fund)}_ir_signal_proof.csv", key="mf_sig_dl")
-    st.caption("Tip: changing the limits until the scorecard looks good only fits the past. Decide the rule first, "
-               "then judge it with “Only data known on that day”.")
-
-
 # ---------------------------------------------------------
 # 0) TOP OF THE PAGE: category BUY / SELL signals for several schemes on ONE chart, and a proof test
 #    Filters: category (LC / MC / SC) → any number of schemes → any of 1, 1.5, 2, 2.5, 3σ.
 #    x̄ and σ = mean and standard deviation of EVERY IR value of EVERY scheme in the category
 #    (all tabs, all days) → one fixed set of limits shared by every scheme in that category.
 #    BUY  = a scheme's IR crosses below x̄ − kσ,  SELL = crosses above x̄ + kσ (limit_signals: one signal
-#    per dip / peak, re-armed when the IR gets back to x̄). Right / wrong = same proof as section 4:
+#    per dip / peak, re-armed when the IR gets back to x̄). Right / wrong = the proof described above:
 #    BUY right if the NAV (or fund − Nifty) is up N months later, SELL right if it is down.
 # ---------------------------------------------------------
 CAT_SD_LEVELS = [1.0, 1.5, 2.0, 2.5, 3.0]
@@ -1105,7 +846,7 @@ def render_category_signals():
 
 # ---------------------------------------------------------
 # Page:  0) multi-scheme BUY / SELL signals (own LC / MC / SC filter)  →  pick ONE scheme  →
-#        1) Information ratio (sheet)  →  2) Sharpe ratio  →  3) IR recovery  →  4) signals of that scheme
+#        1) Information ratio (sheet)  →  2) Sharpe ratio  →  3) IR recovery
 # ---------------------------------------------------------
 def _pick_scheme() -> tuple:
     """Category + scheme pickers. Returns (category, IR tab name)."""
@@ -1166,28 +907,12 @@ def render_mf_page(asset_dfs, fetch_errors):
         note(f"Google Sheets couldn't be reached ({html.escape(str(err))}); showing the last NAV copy downloaded.",
              AMBER, "⚠️")
 
-    # ---------------- date filter ----------------
-    last_day = max(min(LAST_DATE, max_day), first_day)
-    if "mf_from" not in st.session_state:
-        st.session_state["mf_from"] = min(max(DEFAULT_START, first_day), last_day)
-        st.session_state["mf_to"] = last_day
-    # another scheme can have a shorter history: keep the saved dates inside this one's range
-    for k in ("mf_from", "mf_to"):
-        st.session_state[k] = min(max(st.session_state[k], first_day), last_day)
-    with panel():
-        c1, c2, c3 = st.columns([1, 1, 2], vertical_alignment="bottom")
-        d_from = c1.date_input("📍 From date", min_value=first_day, max_value=last_day, format="DD-MM-YYYY",
-                               key="mf_from")
-        d_to = c2.date_input("🏁 To date", min_value=first_day, max_value=last_day, format="DD-MM-YYYY",
-                             key="mf_to")
-        c3.caption(f"Starts on **{max(DEFAULT_START, first_day):%d %b %Y}** by default. You can go back to "
-                   f"**{first_day:%d %b %Y}** (first NAV of {fund}). The 1-year look-back before the From date "
-                   "uses the full history, same as the index charts.")
-    if d_from > d_to:
-        d_from, d_to = d_to, d_from
+    # fixed period (no date picker): DEFAULT_START → last date available
+    d_to = max(min(LAST_DATE, max_day), first_day)
+    d_from = min(max(DEFAULT_START, first_day), d_to)
 
     # 1) Information ratio from the category's IR Google Sheet
-    ir = render_ir_sheet(ir_all, ir_source, ir_err, fund, d_from, d_to, category, tab)
+    ir = render_ir_sheet(ir_all, ir_source, ir_err, fund, category, tab)
 
     # 2) Sharpe ratio of the fund only
     if full.empty:
@@ -1202,7 +927,3 @@ def render_mf_page(asset_dfs, fetch_errors):
 
     # 3) Recovery phase of the Information ratio
     render_ir_recovery(ir, fund)
-
-    # 4) BUY / SELL signals at the mean ± σ limits
-    if not ir.empty:
-        render_band_signals(ir, fund)
