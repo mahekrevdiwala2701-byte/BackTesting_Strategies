@@ -1,9 +1,13 @@
-"""📊 Mutual Funds page for Nippon India Large Cap, top to bottom:
-  1. Information ratio: read straight from the Google Sheet IR_SHEET_ID (tab "Nippon_large_cap", column K)
-  2. Sharpe ratio of the fund only (NAV from MF_NAV_History, ONLY_FUND below)
+"""📊 Mutual Funds page: pick a category (Large / Mid / Small Cap) and a scheme, then top to bottom:
+  1. Information ratio: read straight from the category's IR Google Sheet (src/ir_sheets.py, column K)
+  2. Sharpe ratio of the fund only (NAV from MF_NAV_History if the fund has a tab there,
+     otherwise the Regular-plan NAV in column B of the IR sheet)
   3. Recovery phase of the Information ratio: IR drops below a level → lowest point → back above
+  4. BUY / SELL signals at the IR's mean ± σ limits, and a proof test
 
 Where the data comes from:
+  IR sheets (Drive folder "Mahek Work"): "Large Cap – All Schemes IR", "Mid Cap – All Schemes IR",
+      "Small Cap – All Schemes IR"; one tab per scheme, 1-year rolling IR vs NIFTY 50 (see src/ir_sheets.py)
   Google Sheet "MF_NAV_History" (Drive folder BackTesting): one tab per fund
       Date | NAV - Regular Growth | NAV - Direct Growth
   plus an "Index" tab with each fund's name, category and AMFI scheme codes.
@@ -34,6 +38,8 @@ from src.data_loader import parse_dates
 from src.mf_recovery import clean_nav, as_years_months
 from src.period_picker import LAST_DATE          # 15-10-2026: last date shown anywhere in the app
 from src.period_picker import DEFAULT_START      # 01-01-2018: default From date on every page
+from src.ir_sheets import (IR_WORKBOOKS, IR_CATEGORIES, DEFAULT_IR_CATEGORY, DEFAULT_IR_TAB,
+                           ir_sheet_link)
 
 MF_SHEET_ID = "1kTBWCUK0Sk4qESVATUitjr6KAgN0V3tnbprGl0KtK-g"          # MF_NAV_History
 MF_SHEET_LINK = f"https://docs.google.com/spreadsheets/d/{MF_SHEET_ID}/edit"
@@ -47,10 +53,18 @@ FUND_TABS = {
     "SC - Nippon India": 1422255950, "SC - SBI": 1915893857, "SC - Axis": 930035628,
     "SC - HDFC": 2135183426, "SC - HSBC": 1414816242, "SC - Kotak": 2019375923,
 }
-# The page shows only this one fund. Use any tab name from FUND_TABS above.
+# Default fund for load_mf_history() (also used by the investment page). Any tab name from FUND_TABS above.
 ONLY_FUND = "LC - Nippon India"
 GROUP_OF_PREFIX = {"LC": "Large Cap", "MC": "Mid Cap", "SC": "Small Cap"}
-CACHE_FILE = os.path.join(tempfile.gettempdir(), "multi_asset_lab_sheets", f"mf_nav_{ONLY_FUND.replace(' ', '')}.pkl")
+PREFIX_OF_GROUP = {v: k for k, v in GROUP_OF_PREFIX.items()}
+SHEET_CACHE_DIR = os.path.join(tempfile.gettempdir(), "multi_asset_lab_sheets")
+
+
+def _cache_file(tab: str) -> str:
+    return os.path.join(SHEET_CACHE_DIR, f"mf_nav_{tab.replace(' ', '')}.pkl")
+
+
+CACHE_FILE = _cache_file(ONLY_FUND)
 
 
 
@@ -114,50 +128,63 @@ def _fund_frame(tab: str, raw: pd.DataFrame, info: dict) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner="Loading mutual fund NAVs from Google Sheets...", ttl=3600)
-def load_mf_history():
-    """ONLY_FUND, both plans. Returns (df, source, error).
+def load_mf_history(fund_tab: str = ONLY_FUND):
+    """One fund of MF_NAV_History (tab name from FUND_TABS), both plans. Returns (df, source, error).
     df columns: Date, Fund, Group, Code, NAV_Regular, NAV_Direct."""
+    cache_file = _cache_file(fund_tab)
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             idx_f = pool.submit(_csv, INDEX_GID)
-            tab_f = {ONLY_FUND: pool.submit(_csv, FUND_TABS[ONLY_FUND])}
+            tab_f = {fund_tab: pool.submit(_csv, FUND_TABS[fund_tab])}
             info = _index_info(idx_f.result())
             frames = [_fund_frame(tab, f.result(), info) for tab, f in tab_f.items()]
         df = pd.concat(frames, ignore_index=True)
         if df.empty:
             raise ValueError("the fund tabs are empty")
         try:
-            os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-            df.to_pickle(CACHE_FILE)
+            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+            df.to_pickle(cache_file)
         except OSError:
             pass
         return df, "live", None
     except Exception as e:                                   # noqa: BLE001  (shown to the user)
         err = str(e)[:160]
     try:
-        return pd.read_pickle(CACHE_FILE), "saved", err
+        return pd.read_pickle(cache_file), "saved", err
     except Exception:                                        # noqa: BLE001
         return pd.DataFrame(columns=["Date", "Fund", "Group", "Code", "NAV_Regular", "NAV_Direct"]), "none", err
 
 
 
 # ---------------------------------------------------------
-# 1) Information ratio, read straight from the Google Sheet (tab "Nippon_large_cap")
-#    The numbers are NOT recalculated here: the app shows exactly what the sheet's formulas give.
+# 1) Information ratio, read straight from the category's IR Google Sheet (one tab per scheme,
+#    see src/ir_sheets.py). The numbers are NOT recalculated here: the app shows exactly what the sheet's
+#    formulas give (1-year rolling window, benchmark NIFTY 50).
 #      A Date | B NAV - Regular Growth | C NIFTY 50 Close | D, E daily log growth | F D − E
 #      G Tracking error | H fund 1Y return | I Nifty 1Y return | J (H − I) × 100 | K Info. ratio = J ÷ G × 100
 # ---------------------------------------------------------
-IR_SHEET_ID = "1X_8WaVrsIwpvTjc3InwoOjKt92u8FDFy4kznW_KfNtI"
-IR_SHEET_GID = 0
-IR_SHEET_LINK = f"https://docs.google.com/spreadsheets/d/{IR_SHEET_ID}/edit?gid={IR_SHEET_GID}"
-IR_BACKUP_CSV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "nippon_lc_ir.csv")
-IR_CACHE_FILE = os.path.join(tempfile.gettempdir(), "multi_asset_lab_sheets", "nippon_lc_ir.pkl")
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IR_COLS = ["NAV", "Nifty", "Fund 1Y Return (%)", "Nifty 1Y Return (%)", "Excess 1Y Return (%)", "Tracking error",
            "Information ratio"]
 
 
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_").lower()
+
+
+def scheme_name(tab: str) -> str:
+    """'Nippon India (106235)' → 'Nippon India'."""
+    return re.sub(r"\s*\(\d+\)\s*$", "", tab).strip()
+
+
+def ir_files(category: str, tab: str) -> tuple:
+    """(saved-copy pickle, optional backup CSV in the project folder) for one IR tab."""
+    slug = f"{_slug(category)}_{_slug(tab)}"
+    return (os.path.join(SHEET_CACHE_DIR, f"ir_{slug}.pkl"), os.path.join(PROJECT_DIR, f"ir_{slug}.csv"))
+
+
 def _ir_frame(raw: pd.DataFrame) -> pd.DataFrame:
-    """Sheet columns by position (the IR columns have no header in row 1)."""
+    """Sheet columns by position (row 1 is a header; the IR columns are empty for the first year)."""
     if raw.shape[1] < 11:
         raise ValueError("the IR sheet has fewer than 11 columns (needs A…K)")
     df = pd.DataFrame({"Date": parse_dates(raw.iloc[:, 0]),
@@ -168,41 +195,53 @@ def _ir_frame(raw: pd.DataFrame) -> pd.DataFrame:
                        "Excess 1Y Return (%)": _num(raw.iloc[:, 9]),
                        "Tracking error": _num(raw.iloc[:, 6]),
                        "Information ratio": _num(raw.iloc[:, 10])})
-    df = df.dropna(subset=["Date", "Information ratio"])
+    # keep the first year too (NAV only, IR still blank): the Sharpe fallback and the signal proof use the NAV
+    df = df.dropna(subset=["Date"]).dropna(subset=["NAV", "Information ratio"], how="all")
     df = df.drop_duplicates("Date", keep="last").set_index("Date").sort_index()
-    if df.empty:
-        raise ValueError("no Information ratio values in column K")
+    if df["Information ratio"].dropna().empty:
+        raise ValueError("no Information ratio values in column K (the scheme may have under 1 year of NAVs)")
     return df
 
 
-@st.cache_data(show_spinner="Loading the Information ratio from Google Sheets...", ttl=3600)
-def _ir_live() -> pd.DataFrame:
-    """Live download. Only a SUCCESS is cached (an exception is never cached, so a failed try is retried
-    on the next page load instead of being remembered for an hour)."""
-    return _ir_frame(_ragged_csv(_csv_text(IR_SHEET_GID, IR_SHEET_ID)))
+@st.cache_data(show_spinner="Loading the Information ratio from Google Sheets...", ttl=3600, max_entries=64)
+def _ir_live(sheet_id: str, gid: int) -> pd.DataFrame:
+    """Live download of one IR tab. Only a SUCCESS is cached (an exception is never cached, so a failed try
+    is retried on the next page load instead of being remembered for an hour)."""
+    return _ir_frame(_ragged_csv(_csv_text(gid, sheet_id)))
 
 
-def load_ir_sheet():
-    """Returns (df indexed by Date with IR_COLS, source, error). source = live / saved / backup / none."""
+def load_ir_sheet(category: str = DEFAULT_IR_CATEGORY, tab: str = DEFAULT_IR_TAB):
+    """One scheme's IR tab. Returns (df indexed by Date with IR_COLS, source, error).
+    source = live / saved / backup / none."""
+    wb = IR_WORKBOOKS[category]
+    cache_file, backup_csv = ir_files(category, tab)
     try:
-        df = _ir_live()
+        df = _ir_live(wb["sheet_id"], wb["tabs"][tab])
         try:
-            os.makedirs(os.path.dirname(IR_CACHE_FILE), exist_ok=True)
-            df.to_pickle(IR_CACHE_FILE)
+            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+            df.to_pickle(cache_file)
         except OSError:
             pass
         return df, "live", None
     except Exception as e:                                   # noqa: BLE001  (shown to the user)
         err = str(e)[:160]
     try:
-        return pd.read_pickle(IR_CACHE_FILE), "saved", err
+        return pd.read_pickle(cache_file), "saved", err
     except Exception:                                        # noqa: BLE001
         pass
     try:
-        with open(IR_BACKUP_CSV, encoding="utf-8-sig") as f:
+        with open(backup_csv, encoding="utf-8-sig") as f:
             return _ir_frame(_ragged_csv(f.read())), "backup", err
     except Exception:                                        # noqa: BLE001
         return pd.DataFrame(columns=IR_COLS), "none", err
+
+
+def ir_tab_nav(ir_all: pd.DataFrame, fund: str, group: str) -> pd.DataFrame:
+    """Fallback NAV table (Regular plan only) from column B of the IR sheet, for funds that have no tab in
+    MF_NAV_History. Same columns as load_mf_history()."""
+    nav = ir_all["NAV"].dropna() if "NAV" in ir_all else pd.Series(dtype=float)
+    return pd.DataFrame({"Date": nav.index, "Fund": fund, "Group": group, "Code": 0,
+                         "NAV_Regular": nav.to_numpy(), "NAV_Direct": np.nan})
 
 
 def _line_chart(main: str, m: pd.DataFrame, metric: str, title: str, color: str, key: str,
@@ -234,17 +273,23 @@ def _line_chart(main: str, m: pd.DataFrame, metric: str, title: str, color: str,
         chart(fig, key=key)
 
 
-def render_ir_sheet(ir_all: pd.DataFrame, source: str, err, fund: str, d_from, d_to):
-    """Information ratio section (first on the page): ONLY the "Info. ratio" column (K) of the sheet,
+def render_ir_sheet(ir_all: pd.DataFrame, source: str, err, fund: str, d_from, d_to,
+                    category: str = DEFAULT_IR_CATEGORY, tab: str = DEFAULT_IR_TAB):
+    """Information ratio section (first on the page): ONLY the "Info. ratio" column (K) of the scheme's tab,
     exactly as the sheet shows it. Returns the IR rows inside the dates picked."""
-    section("Information ratio", "The “Info. ratio” column of the Nippon_large_cap Google Sheet", "🎯", VIOLET)
+    link = ir_sheet_link(category, tab)
+    section("Information ratio",
+            f"The “IR” column of the {category} IR Google Sheet, tab “{tab}” (1-year rolling, vs NIFTY 50)",
+            "🎯", VIOLET)
     if ir_all.empty:
-        note(f"Couldn't load the <a href='{IR_SHEET_LINK}' target='_blank'>Information ratio sheet</a> "
+        note(f"Couldn't load the <a href='{link}' target='_blank'>{category} Information ratio sheet</a> "
              f"({html.escape(str(err))}).", BAD, "⛔")
         return ir_all
     if source in ("saved", "backup"):
-        note(f"The IR sheet couldn't be reached ({html.escape(str(err))}); showing the "
-             f"{'last copy downloaded' if source == 'saved' else 'backup file nippon_lc_ir.csv'}.", AMBER, "⚠️")
+        backup = os.path.basename(ir_files(category, tab)[1])
+        note(f"The <a href='{link}' target='_blank'>IR sheet</a> couldn't be reached ({html.escape(str(err))}); "
+             f"showing the {'last copy downloaded' if source == 'saved' else f'backup file {backup}'}.",
+             AMBER, "⚠️")
     # Full history from the sheet, exactly like the sheet's own chart (the page's date filter is NOT applied here)
     v = ir_all["Information ratio"].dropna().sort_index()
     fig = go.Figure(go.Scatter(x=v.index, y=v, mode="lines", name="Info. ratio",
@@ -260,8 +305,7 @@ def render_ir_sheet(ir_all: pd.DataFrame, source: str, err, fund: str, d_from, d
                       xaxis=dict(showgrid=False, rangeslider=dict(visible=True, thickness=0.05)))
     with panel():
         chart(fig, key="mf_ir_sheet_line")
-    st.caption("Full history of the sheet's “Info. ratio” column, same as the chart in the sheet. "
-               "Drag the slider under the chart to zoom.")
+    st.caption("Full history of the sheet's IR column (K). Drag the slider under the chart to zoom.")
 
     table = pd.DataFrame({"Date": v.index.date, "Info. ratio": v.to_numpy()})
     with panel():
@@ -269,7 +313,7 @@ def render_ir_sheet(ir_all: pd.DataFrame, source: str, err, fund: str, d_from, d
                      column_config={"Date": st.column_config.DateColumn(format="DD-MM-YYYY"),
                                     "Info. ratio": st.column_config.NumberColumn(format="%.8f")})
     st.download_button("⬇️  Download Info. ratio (CSV)", table.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="nippon_lc_info_ratio.csv", mime="text/csv", key="mf_ir_dl")
+                       file_name=f"{_slug(fund)}_info_ratio.csv", mime="text/csv", key="mf_ir_dl")
     # the recovery section below uses the same full history (no date filter)
     ir = ir_all.sort_index()
     return ir
@@ -460,7 +504,7 @@ def render_ir_recovery(ir: pd.DataFrame, fund: str):
                      column_config={c: st.column_config.DateColumn(format="DD-MM-YYYY")
                                     for c in ("Below from", "Lowest on", "Back above on")})
     st.download_button("⬇️  Download (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="nippon_lc_ir_recovery.csv", key="mf_ir_rec_dl")
+                       file_name=f"{_slug(fund)}_ir_recovery.csv", key="mf_ir_rec_dl")
 
 
 # ---------------------------------------------------------
@@ -758,45 +802,378 @@ def render_band_signals(ir: pd.DataFrame, fund: str):
                      hide_index=True, width="stretch",
                      column_config={"Date": st.column_config.DateColumn(format="DD-MM-YYYY")})
     st.download_button("⬇️  Download signals & results (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="nippon_lc_ir_signal_proof.csv", key="mf_sig_dl")
+                       file_name=f"{_slug(fund)}_ir_signal_proof.csv", key="mf_sig_dl")
     st.caption("Tip: changing the limits until the scorecard looks good only fits the past. Decide the rule first, "
                "then judge it with “Only data known on that day”.")
 
 
 # ---------------------------------------------------------
-# Page:  1) Information ratio (sheet)  →  2) Sharpe ratio (Nippon LC)  →  3) IR recovery phase  →  4) signals
+# 0) TOP OF THE PAGE: category BUY / SELL signals for several schemes on ONE chart, and a proof test
+#    Filters: category (LC / MC / SC) → any number of schemes → any of 1, 1.5, 2, 2.5, 3σ.
+#    x̄ and σ = mean and standard deviation of EVERY IR value of EVERY scheme in the category
+#    (all tabs, all days) → one fixed set of limits shared by every scheme in that category.
+#    BUY  = a scheme's IR crosses below x̄ − kσ,  SELL = crosses above x̄ + kσ (limit_signals: one signal
+#    per dip / peak, re-armed when the IR gets back to x̄). Right / wrong = same proof as section 4:
+#    BUY right if the NAV (or fund − Nifty) is up N months later, SELL right if it is down.
 # ---------------------------------------------------------
+CAT_SD_LEVELS = [1.0, 1.5, 2.0, 2.5, 3.0]
+CAT_DEFAULT_LEVELS = [1.5]
+SCHEME_COLORS = ["#1F2937", "#2563EB", "#EA580C", "#7C3AED", "#0D9488", "#DB2777", "#CA8A04", "#0891B2",
+                 "#65A30D", "#B45309", "#4B5563", "#1E3A8A"]
+
+
+def _category_file(category: str) -> str:
+    return os.path.join(SHEET_CACHE_DIR, f"ir_category_{_slug(category)}.pkl")
+
+
+def _download_ir(sheet_id: str, gid: int):
+    """One tab → DataFrame (NAV, Nifty, Information ratio), or the error text.
+    Runs in a worker thread: no Streamlit calls here."""
+    try:
+        return _ir_frame(_ragged_csv(_csv_text(gid, sheet_id)))[["NAV", "Nifty", "Information ratio"]]
+    except Exception as e:                                   # noqa: BLE001
+        return str(e)[:120]
+
+
+@st.cache_data(show_spinner="Loading the Information ratio of every scheme in the category...", ttl=3600)
+def _category_ir_live(sheet_id: str, tabs: tuple) -> tuple:
+    """({tab: DataFrame}, {tab: error}) for every (tab, gid) in `tabs`, downloaded 8 at a time."""
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        got = dict(zip([t for t, _ in tabs], pool.map(lambda tg: _download_ir(sheet_id, tg[1]), tabs)))
+    frames = {t: v for t, v in got.items() if isinstance(v, pd.DataFrame)}
+    errors = {t: v for t, v in got.items() if not isinstance(v, pd.DataFrame)}
+    if not frames:
+        raise ValueError(next(iter(errors.values()), "no IR values in any tab"))
+    return frames, errors
+
+
+def load_category_ir(category: str) -> tuple:
+    """({tab: DataFrame NAV / Nifty / Information ratio}, {tab: error}, source).
+    Falls back to the last complete download kept on disk."""
+    wb = IR_WORKBOOKS[category]
+    path = _category_file(category)
+    try:
+        frames, errors = _category_ir_live(wb["sheet_id"], tuple(wb["tabs"].items()))
+        if all("1 year" in e for e in errors.values()):     # only young schemes missing = a complete download
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                pd.to_pickle(frames, path)
+            except OSError:
+                pass
+        return frames, errors, "live"
+    except Exception as e:                                   # noqa: BLE001
+        err = str(e)[:160]
+    try:
+        return pd.read_pickle(path), {"(all tabs)": err}, "saved"
+    except Exception:                                        # noqa: BLE001
+        return {}, {"(all tabs)": err}, "none"
+
+
+def render_category_signals():
+    section("BUY / SELL signals · several schemes",
+            "Pick a category, the schemes and the σ limits. x̄ and σ come from every IR value of every scheme "
+            "in the category; then check: was each signal right?", "🚦", INDIGO)
+
+    # ---------------- filters ----------------
+    with panel():
+        c1, c2, c3 = st.columns([1.3, 3, 1.7], vertical_alignment="bottom")
+        if st.session_state.get("mf_top_cat") not in IR_WORKBOOKS:
+            st.session_state["mf_top_cat"] = DEFAULT_IR_CATEGORY
+        category = c1.segmented_control("Category", IR_CATEGORIES, key="mf_top_cat",
+                                        format_func=lambda c: PREFIX_OF_GROUP.get(c, c)) or DEFAULT_IR_CATEGORY
+        frames, errors, source = load_category_ir(category)
+        ir_of = {t: f["Information ratio"].dropna().sort_index() for t, f in frames.items()}
+        ir_of = {t: v for t, v in ir_of.items() if len(v)}
+        tabs = [t for t in IR_WORKBOOKS[category]["tabs"] if t in ir_of]
+        key = f"mf_top_tabs_{PREFIX_OF_GROUP.get(category, category)}"
+        if key not in st.session_state or not set(st.session_state[key]) <= set(tabs):
+            same = [t for t in tabs if scheme_name(t) == scheme_name(DEFAULT_IR_TAB)]
+            st.session_state[key] = same[:1] or tabs[:1]
+        picked = c2.multiselect(f"{category} schemes", tabs, key=key, max_selections=len(SCHEME_COLORS),
+                                placeholder="Pick one or more schemes",
+                                help=f"Up to {len(SCHEME_COLORS)} schemes on one chart.")
+        if "mf_top_levels" not in st.session_state:
+            st.session_state["mf_top_levels"] = CAT_DEFAULT_LEVELS
+        levels = sorted(c3.multiselect("Std dev (σ) limits", CAT_SD_LEVELS, key="mf_top_levels",
+                                       format_func=lambda k: f"± {k:g}σ"))
+        c4, c5, c6 = st.columns([1.3, 1.5, 2.2], vertical_alignment="bottom")
+        sig_day = c4.selectbox("Signal on", SIGNAL_DAYS, index=0, key="mf_top_day",
+                               help="Crosses the limit = the first day past it. Confirmed = the first day the IR "
+                                    "comes back inside the limit.")
+        horizon = c5.selectbox("Check the result after", list(HORIZONS), index=2, key="mf_top_h")
+        right_mode = c6.selectbox("“Right” means", RIGHT_MODES, index=0, key="mf_top_right",
+                                  help="NAV: BUY right if the NAV is higher N months later, SELL right if lower. "
+                                       "Fund vs Nifty: BUY right if the fund beat Nifty 50 over those months, "
+                                       "SELL right if it did worse.")
+    link = ir_sheet_link(category)
+    if not ir_of:
+        note(f"Couldn't load the <a href='{link}' target='_blank'>{category} IR sheet</a> "
+             f"({html.escape(str(next(iter(errors.values()), '')))}). Share it as "
+             "<b>Anyone with the link → Viewer</b>.", BAD, "⛔")
+        return
+    if source == "saved":
+        note(f"The <a href='{link}' target='_blank'>{category} IR sheet</a> couldn't be reached; showing the last "
+             "copy downloaded.", AMBER, "⚠️")
+    left_out = [t for t in IR_WORKBOOKS[category]["tabs"] if t not in ir_of]
+    if left_out:
+        st.caption("Not in the list (under 1 year of NAVs, or couldn't be loaded): " + ", ".join(left_out) + ".")
+
+    # the category's limits: one mean and one σ from all schemes and all days
+    pooled = pd.concat(list(ir_of.values()), ignore_index=True)
+    xbar, sd = float(pooled.mean()), float(pooled.std())
+    if not picked or not levels:
+        note("Pick at least one scheme and one σ limit.", AMBER, "👆")
+        return
+    months = HORIZONS[horizon]
+    vs_nifty = right_mode == RIGHT_MODES[1]
+
+    # ---------------- signals for every scheme × level, and the proof ----------------
+    parts, pools = [], []
+    for tab in picked:
+        v = ir_of[tab]
+        f = frames[tab]
+        nav, nifty = f["NAV"].dropna(), f["Nifty"].dropna()
+        mid = pd.Series(xbar, index=v.index)
+        for k in levels:
+            raw = limit_signals(v, mid - k * sd, mid + k * sd, mid, sig_day == SIGNAL_DAYS[1])
+            if raw:
+                parts.append(pd.DataFrame({"Scheme": tab, "Side": [s for s, _ in raw], "k": k,
+                                           "Date": v.index[[i for _, i in raw]],
+                                           "IR": [v.iloc[i] for _, i in raw],
+                                           "Limit": [xbar - k * sd if s == "BUY" else xbar + k * sd
+                                                     for s, _ in raw]}))
+        days = v.index
+        p = forward_return(nav, days, months)
+        if vs_nifty and len(nifty):
+            p = p - forward_return(nifty, days, months)
+        pools.append(p)
+    sig = (pd.concat(parts, ignore_index=True) if parts else
+           pd.DataFrame(columns=["Scheme", "Side", "k", "Date", "IR", "Limit"]))
+    sig["Date"] = pd.to_datetime(sig["Date"])
+    sig = sig.sort_values(["Date", "Scheme", "k"]).reset_index(drop=True)
+    sig["Signal"] = [f"{s} {k:g}σ" for s, k in zip(sig["Side"], sig["k"])]
+    sig["NAV"] = np.nan
+    sig["Checked (%)"] = np.nan
+    for tab in sig["Scheme"].unique():
+        m_ = sig["Scheme"] == tab
+        nav, nifty = frames[tab]["NAV"].dropna(), frames[tab]["Nifty"].dropna()
+        sig.loc[m_, "NAV"] = nav.reindex(sig.loc[m_, "Date"], method="ffill").to_numpy()
+        fwd = forward_return(nav, sig.loc[m_, "Date"], months)
+        if vs_nifty and len(nifty):
+            fwd = fwd - forward_return(nifty, sig.loc[m_, "Date"], months)
+        sig.loc[m_, "Checked (%)"] = fwd
+    fwd = sig["Checked (%)"].to_numpy(dtype=float)
+    is_buy = (sig["Side"] == "BUY").to_numpy()
+    sig["Right"] = np.where(np.isnan(fwd), np.nan, np.where(is_buy, fwd > 0, fwd < 0))
+    pool = np.concatenate(pools) if pools else np.array([])
+
+    # ---------------- chart (same look as the single-scheme signal chart) ----------------
+    x0 = min(ir_of[t].index.min() for t in picked)
+    x1 = max(ir_of[t].index.max() for t in picked)
+    xs = [x0, x1]
+    fig = go.Figure()
+    shade = lambda i: 0.05 + 0.07 * i                       # deeper zone = darker shade
+    for side, col, sign in (("SELL", _SELL_C, 1), ("BUY", _BUY_C, -1)):
+        lines = [xbar] + [xbar + sign * k * sd for k in levels]
+        for i, (y, k) in enumerate(zip(lines, [0.0] + levels)):
+            fig.add_trace(go.Scatter(
+                x=xs, y=[y, y], mode="lines", hoverinfo="skip", showlegend=False,
+                fill="tonexty" if i else None, fillcolor=hex_rgba(col, shade(i - 1)) if i else None,
+                line=dict(color=col if i else VIOLET, width=(1.2 + 0.6 * (i - 1)) if i else 0.1,
+                          dash="dash" if i else "solid")))
+            if i:
+                fig.add_annotation(x=x1, y=y, xanchor="left", showarrow=False,
+                                   text=f"<b>{'+' if sign > 0 else '−'}{k:g}σ {y:.1f} → {side} {k:g}σ</b>",
+                                   font=dict(color=col, size=11))
+    fig.add_trace(go.Scatter(x=xs, y=[xbar, xbar], mode="lines", hoverinfo="skip", showlegend=False,
+                             line=dict(color=VIOLET, width=2.6)))
+    fig.add_annotation(x=x1, y=xbar, xanchor="left", showarrow=False, text=f"<b>Mean {xbar:.1f}</b>",
+                       font=dict(color=VIOLET, size=12))
+    fig.add_hline(y=0, line_color="#000000", line_width=0.6, opacity=0.5)
+    one = len(picked) == 1
+    for n, tab in enumerate(picked):
+        col = SCHEME_COLORS[n % len(SCHEME_COLORS)]
+        v = ir_of[tab]
+        fig.add_trace(go.Scatter(x=v.index, y=v.round(3), mode="lines", name=tab, legendgroup=tab,
+                                 showlegend=not one, line=dict(color=col, width=1.3),
+                                 hovertemplate="%{x|%d %b %Y} · <b>IR %{y:.2f}</b><extra>" + tab + "</extra>"))
+        for side, sc, sym, pos in (("BUY", _BUY_C, "triangle-up", "bottom center"),
+                                   ("SELL", _SELL_C, "triangle-down", "top center")):
+            t = sig[(sig["Scheme"] == tab) & (sig["Side"] == side)]
+            if t.empty:
+                continue
+            mark = ["✓" if r == 1 else "✗" if r == 0 else "…" for r in t["Right"]]
+            fig.add_trace(go.Scatter(
+                x=t["Date"], y=t["IR"], mode="markers+text", textposition=pos, legendgroup=tab, showlegend=False,
+                text=[f"{side} {m}" for m in mark],
+                textfont=dict(color=sc, size=11, family="Arial Black"),
+                marker=dict(symbol=sym, size=[17 + 6 * levels.index(k) for k in t["k"]],
+                            line=dict(color=sc, width=2), color=[sc if r == 1 else "#FFFFFF" for r in t["Right"]]),
+                customdata=np.stack([t["Signal"], t["NAV"].round(2),
+                                     [f"{x:+.1f}%" if pd.notna(x) else "not known yet" for x in t["Checked (%)"]],
+                                     mark], axis=1),
+                hovertemplate="<b>%{customdata[0]} %{customdata[3]}</b> %{x|%d %b %Y}<br>IR %{y:.2f} · "
+                              "NAV ₹%{customdata[1]}"
+                              f"<br>{'fund − Nifty' if vs_nifty else 'NAV'} after {horizon}: %{{customdata[2]}}"
+                              f"<extra>{tab}</extra>"))
+    top = max(levels)
+    lo_y = min(min(ir_of[t].min() for t in picked), xbar - top * sd)
+    hi_y = max(max(ir_of[t].max() for t in picked), xbar + top * sd)
+    fig.update_layout(**PLOT_LAYOUT)
+    fig.update_layout(height=600, hovermode="closest", plot_bgcolor="#FFFFFF", showlegend=not one,
+                      title=(f"{picked[0] if one else f'{len(picked)} {category} schemes'}: Info. ratio · "
+                             f"{category} mean with ± {', '.join(f'{k:g}' for k in levels)}σ limits"),
+                      yaxis=dict(title="Info. ratio", gridcolor="#EEEEEE", range=[lo_y - 15, hi_y + 20]),
+                      xaxis=dict(showgrid=False, rangeslider=dict(visible=True, thickness=0.05)),
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+                      margin=dict(l=12, r=190, t=90 if not one else 50, b=12))
+    with panel():
+        chart(fig, key="mf_top_chart")
+    st.caption(f"Mean and σ = all {len(pooled):,} daily IR values of the {len(ir_of)} {category} schemes "
+               f"(x̄ {xbar:.2f}, σ {sd:.2f}), the same limits for every scheme. ▲ BUY when a scheme's IR crosses "
+               "below x̄ − kσ, ▼ SELL when it crosses above x̄ + kσ (one signal per dip / peak). "
+               f"Filled marker = ✓ right, hollow = ✗ wrong, “…” = less than {horizon} ago. "
+               "Bigger marker = wider σ limit. ⚠️ x̄ and σ use the whole history, so early signals use numbers "
+               "nobody knew then.")
+
+    # ---------------- scorecard (all picked schemes together) ----------------
+    what = "fund − Nifty" if vs_nifty else "NAV"
+    rows = []
+    for side in ("BUY", "SELL"):
+        good_up = side == "BUY"
+        for k in levels:
+            kind = f"{side} {k:g}σ"
+            t = sig[(sig["Signal"] == kind) & sig["Checked (%)"].notna()]
+            avg = t["Checked (%)"].mean() if len(t) else np.nan
+            rows.append({
+                "Signal": f"{'▲' if good_up else '▼'} {kind}",
+                "Signals": int((sig["Signal"] == kind).sum()), "Checked": len(t),
+                "Right": int(t["Right"].sum()) if len(t) else 0,
+                "Hit rate": t["Right"].mean() * 100 if len(t) else np.nan,
+                "Hit rate, any day": np.nanmean(pool > 0 if good_up else pool < 0) * 100 if len(pool) else np.nan,
+                f"Avg {what} after signal": avg,
+                f"Avg {what}, any day": np.nanmean(pool) if len(pool) else np.nan,
+                "Random days as good": random_days_test(pool, avg, len(t), good_up),
+            })
+    card = pd.DataFrame(rows)
+    with panel():
+        st.markdown(f"**Scorecard: {what} change {horizon} after each signal "
+                    f"({len(picked)} scheme{'s' if len(picked) > 1 else ''} together)**")
+        st.dataframe(card.style.format({"Hit rate": "{:.0f}%", "Hit rate, any day": "{:.0f}%",
+                                        f"Avg {what} after signal": "{:+.1f}%", f"Avg {what}, any day": "{:+.1f}%",
+                                        "Random days as good": "{:.0f}%"}, na_rep="—"),
+                     hide_index=True, width="stretch")
+
+    # ---------------- where each scheme is now ----------------
+    now_rows = []
+    for tab in picked:
+        v = ir_of[tab]
+        s = sig[sig["Scheme"] == tab]
+        last = s.iloc[-1] if len(s) else None
+        now_rows.append({"Scheme": tab, "Date": v.index[-1].date(), "IR now": v.iloc[-1],
+                         "σ from x̄": (v.iloc[-1] - xbar) / sd,
+                         "Zone": next((f"below −{k:g}σ (BUY zone)" for k in reversed(levels)
+                                       if v.iloc[-1] < xbar - k * sd),
+                                      next((f"above +{k:g}σ (SELL zone)" for k in reversed(levels)
+                                            if v.iloc[-1] > xbar + k * sd), "inside the limits")),
+                         "Last signal": f"{last['Signal']} on {last['Date']:%d-%m-%Y}" if last is not None else "—"})
+    with panel():
+        st.markdown("**Where each scheme is now**")
+        st.dataframe(pd.DataFrame(now_rows).style.format({"IR now": "{:.2f}", "σ from x̄": "{:+.2f}"}),
+                     hide_index=True, width="stretch",
+                     column_config={"Date": st.column_config.DateColumn(format="DD-MM-YYYY")})
+
+    # ---------------- every signal ----------------
+    view = pd.DataFrame({
+        "Scheme": sig["Scheme"],
+        "Signal": [("▲ " if s == "BUY" else "▼ ") + x for s, x in zip(sig["Side"], sig["Signal"])],
+        "Date": sig["Date"].dt.date, "IR": sig["IR"], "Limit": sig["Limit"], "NAV": sig["NAV"],
+        f"Checked: {what} after {horizon}": sig["Checked (%)"],
+        "Result": ["✓ right" if r == 1 else "✗ wrong" if r == 0 else "… not yet" for r in sig["Right"]],
+    }).iloc[::-1]
+    with st.expander(f"📋 All {len(view)} signals", expanded=False):
+        st.dataframe(view.style.format({"IR": "{:.2f}", "Limit": "{:.2f}", "NAV": "₹{:.2f}",
+                                        f"Checked: {what} after {horizon}": "{:+.1f}%"}, na_rep="—")
+                     .map(lambda s: f"color:{_BUY_C};font-weight:700" if "BUY" in str(s) or "✓" in str(s)
+                          else f"color:{_SELL_C};font-weight:700" if "SELL" in str(s) or "✗" in str(s) else "",
+                          subset=["Signal", "Result"]),
+                     hide_index=True, width="stretch",
+                     column_config={"Date": st.column_config.DateColumn(format="DD-MM-YYYY")})
+    st.download_button("⬇️  Download signals & results (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"{_slug(category)}_ir_signals.csv", mime="text/csv", key="mf_top_dl")
+
+
+# ---------------------------------------------------------
+# Page:  0) multi-scheme BUY / SELL signals (own LC / MC / SC filter)  →  pick ONE scheme  →
+#        1) Information ratio (sheet)  →  2) Sharpe ratio  →  3) IR recovery  →  4) signals of that scheme
+# ---------------------------------------------------------
+def _pick_scheme() -> tuple:
+    """Category + scheme pickers. Returns (category, IR tab name)."""
+    if st.session_state.get("mf_ir_cat") not in IR_WORKBOOKS:
+        st.session_state["mf_ir_cat"] = DEFAULT_IR_CATEGORY
+    with panel():
+        c1, c2 = st.columns([1.4, 2], vertical_alignment="bottom")
+        category = c1.segmented_control("Category", IR_CATEGORIES, key="mf_ir_cat") or DEFAULT_IR_CATEGORY
+        tabs = list(IR_WORKBOOKS[category]["tabs"])
+        key = f"mf_ir_tab_{PREFIX_OF_GROUP.get(category, category)}"
+        if st.session_state.get(key) not in tabs:                 # first visit, or a tab was removed
+            same = [t for t in tabs if scheme_name(t) == scheme_name(DEFAULT_IR_TAB)]   # Nippon India in each
+            st.session_state[key] = same[0] if same else tabs[0]
+        tab = c2.selectbox("Scheme (Regular Growth)", tabs, key=key,
+                           help="One tab per scheme in the category's IR Google Sheet (AMFI code in brackets).")
+        st.caption(f"Source: <{ir_sheet_link(category, tab)}> · IR vs NIFTY 50, 1-year rolling window.")
+    return category, tab
+
+
 def render_mf_page(asset_dfs, fetch_errors):
     sidebar_nav("mf")
     st.markdown("<style>[data-testid='stSidebar'],[data-testid='stSidebarCollapsedControl'],"
                 "[data-testid='stExpandSidebarButton']{display:none !important}</style>", unsafe_allow_html=True)
 
-    full, source, err = load_mf_history()
-    ir_all, ir_source, ir_err = load_ir_sheet()
-    if full.empty and ir_all.empty:
-        hero("Mutual Fund", "No data loaded.", page="mf", eyebrow="NAV data")
-        note(f"Couldn't load the <a href='{MF_SHEET_LINK}' target='_blank'>MF_NAV_History sheet</a> "
-             f"({html.escape(str(err))}) or the <a href='{IR_SHEET_LINK}' target='_blank'>IR sheet</a> "
-             f"({html.escape(str(ir_err))}). Share them as <b>Anyone with the link → Viewer</b>.", BAD, "⛔")
-        st.stop()
-    if not full.empty:
-        fund = full["Fund"].iloc[0]
-        full = full[full["Fund"] == fund].sort_values("Date")    # one fund only (also guards an old saved copy)
-        group = full["Group"].iloc[0]
-        first_day, max_day = full["Date"].min().date(), full["Date"].max().date()
+    hero("Mutual Funds", "BUY / SELL signals from the Information ratio, then one scheme in detail: IR, Sharpe "
+         "ratio and IR recovery.", page="mf", eyebrow="Mutual Fund")
+
+    # 0) TOP: BUY / SELL signals of several schemes on one chart, limits from the whole category
+    render_category_signals()
+
+    # ---------------- one scheme in detail ----------------
+    section("One scheme in detail", "Pick the category and the scheme for the sections below", "🔎", VIOLET)
+    category, tab = _pick_scheme()
+    ir_all, ir_source, ir_err = load_ir_sheet(category, tab)
+    name = scheme_name(tab)
+
+    # Sharpe NAV: MF_NAV_History has both plans for a few funds; otherwise use the IR sheet's Regular NAV
+    nav_tab = f"{PREFIX_OF_GROUP.get(category, '')} - {name}"
+    if nav_tab in FUND_TABS:
+        full, source, err = load_mf_history(nav_tab)
     else:
-        fund, group = "Nippon India Large Cap Fund", "Large Cap"
-        first_day, max_day = ir_all.index.min().date(), ir_all.index.max().date()
-    hero(fund, f"{group} · Information ratio, Sharpe ratio and IR recovery.", page="mf", eyebrow="Mutual Fund")
+        full, source, err = pd.DataFrame(), "ir", None
+    if full.empty and not ir_all.empty:
+        full, source = ir_tab_nav(ir_all, f"{name} {category} Fund", category), (source if source != "none" else "ir")
+    if full.empty and ir_all.empty:
+        note(f"Couldn't load the <a href='{ir_sheet_link(category, tab)}' target='_blank'>{category} IR sheet</a> "
+             f"({html.escape(str(ir_err))})"
+             + (f" or the <a href='{MF_SHEET_LINK}' target='_blank'>MF_NAV_History sheet</a> "
+                f"({html.escape(str(err))})" if err else "")
+             + ". Share them as <b>Anyone with the link → Viewer</b>.", BAD, "⛔")
+        st.stop()
+    fund = full["Fund"].iloc[0]
+    full = full[full["Fund"] == fund].sort_values("Date")        # one fund only (also guards an old saved copy)
+    group = full["Group"].iloc[0]
+    first_day, max_day = full["Date"].min().date(), full["Date"].max().date()
+    st.markdown(f"#### {html.escape(fund)} · {html.escape(group)}")
     if source == "saved":
         note(f"Google Sheets couldn't be reached ({html.escape(str(err))}); showing the last NAV copy downloaded.",
              AMBER, "⚠️")
 
     # ---------------- date filter ----------------
-    last_day = min(LAST_DATE, max_day)
+    last_day = max(min(LAST_DATE, max_day), first_day)
     if "mf_from" not in st.session_state:
         st.session_state["mf_from"] = min(max(DEFAULT_START, first_day), last_day)
         st.session_state["mf_to"] = last_day
+    # another scheme can have a shorter history: keep the saved dates inside this one's range
+    for k in ("mf_from", "mf_to"):
+        st.session_state[k] = min(max(st.session_state[k], first_day), last_day)
     with panel():
         c1, c2, c3 = st.columns([1, 1, 2], vertical_alignment="bottom")
         d_from = c1.date_input("📍 From date", min_value=first_day, max_value=last_day, format="DD-MM-YYYY",
@@ -809,8 +1186,8 @@ def render_mf_page(asset_dfs, fetch_errors):
     if d_from > d_to:
         d_from, d_to = d_to, d_from
 
-    # 1) Information ratio from the Google Sheet
-    ir = render_ir_sheet(ir_all, ir_source, ir_err, fund, d_from, d_to)
+    # 1) Information ratio from the category's IR Google Sheet
+    ir = render_ir_sheet(ir_all, ir_source, ir_err, fund, d_from, d_to, category, tab)
 
     # 2) Sharpe ratio of the fund only
     if full.empty:
@@ -818,6 +1195,9 @@ def render_mf_page(asset_dfs, fetch_errors):
         note(f"Couldn't load the <a href='{MF_SHEET_LINK}' target='_blank'>MF_NAV_History sheet</a> "
              f"({html.escape(str(err))}).", BAD, "⛔")
     else:
+        if source == "ir":
+            note("This fund has no tab in MF_NAV_History, so the Sharpe ratio uses the Regular-plan NAV from the "
+                 "IR sheet (column B). The Direct plan isn't available for it.", INDIGO, "ℹ️")
         render_sharpe(full[full["Date"] <= pd.Timestamp(d_to)], fund, d_from, d_to)
 
     # 3) Recovery phase of the Information ratio

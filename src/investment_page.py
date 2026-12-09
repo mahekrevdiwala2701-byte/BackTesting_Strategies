@@ -347,7 +347,8 @@ def render_investment_page(asset_dfs, fetch_errors):
              "Value = −Price × Qty and Ledger = previous Ledger + Value are live Excel formulas.",
              EMERALD, "📊")
         _ledger_download(trade_log, prices, total_amount, used, mode, start_date, end_date,
-                         "⬇️  Download ledger (Excel)", "inv_xlsx_download", primary=True)
+                         "⬇️  Download ledger (Excel)", "inv_xlsx_download", primary=True,
+                         decisions=decisions, lookback_label=lookback_label)
     if on["inv_show_breakdown"]:
         # ---------------- Breakdown table ----------------
         section("Asset-wise breakdown", "Net invested = money put in minus money taken out at rebalances", "📋",
@@ -376,12 +377,13 @@ def render_investment_page(asset_dfs, fetch_errors):
                                start_date, end_date, decisions, lookback_label)
 
 
-def _ledger_download(trade_log, prices, amount, used, mode, start_date, end_date, label, key, primary=False):
+def _ledger_download(trade_log, prices, amount, used, mode, start_date, end_date, label, key, primary=False,
+                     decisions=None, lookback_label=None):
     """Download button for the Excel in the SmartSwitch ledger format (used by every download on this page)."""
     xlsx = build_ledger_workbook(trade_log, prices, amount, {n: ASSET_SHORT[n] for n in used},
                                  st.session_state.get("inv_ledger_type", "MF") or "MF",
                                  st.session_state.get("inv_ledger_name", "SmartSwitch") or "SmartSwitch",
-                                 st.session_state.get("invest_mf_plan", "Regular"))
+                                 st.session_state.get("invest_mf_plan", "Regular"), decisions, lookback_label)
     st.download_button(label, xlsx, file_name=f"ledger_{mode}_{start_date:%Y%m%d}_{end_date:%Y%m%d}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        type="primary" if primary else "secondary", key=key)
@@ -499,4 +501,5 @@ def _render_rebalance_data(schedule, trade_log, used, prices, units_df, values, 
     st.dataframe(blank_missing(reb)[0], width="stretch", height=340, hide_index=True)
     _ledger_download(trade_log, prices, trade_log['Portfolio Value (₹)'].iloc[0], used,
                      st.session_state.get("invest_mode", "diff"), start_date, end_date,
-                     "⬇️  Download rebalance log (Excel ledger)", "inv_log_download")
+                     "⬇️  Download rebalance log (Excel ledger)", "inv_log_download",
+                     decisions=decisions, lookback_label=lookback_label)
