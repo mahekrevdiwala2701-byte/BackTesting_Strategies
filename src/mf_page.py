@@ -14,13 +14,20 @@ Where the data comes from:
   History = AMFI's daily NAV files (from 3-Apr-2006); the sheet's Apps Script adds each new day at ~6 AM IST
   from api.mfapi.in. The sheet must be shared as "Anyone with the link → Viewer".
   The last good download is kept on disk and used if Google Sheets can't be reached.
+
+Speed: by default the page reads a SAVED COPY of all the sheets from data/mf/ in this repo (loads in under a
+second). The copy is rebuilt every morning by .github/workflows/refresh-mf-data.yml, which runs
+scripts/build_mf_snapshot.py. The "Load latest from Google Sheets" button on the page switches to the slow live
+download for that session. If the saved copy is missing, the page downloads live as before.
 """
+import json
 import csv
 import html
 import io
 import os
 import re
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -65,6 +72,51 @@ def _cache_file(tab: str) -> str:
 
 
 CACHE_FILE = _cache_file(ONLY_FUND)
+
+# ---------------------------------------------------------
+# Saved copy of the sheets (fast): data/mf/*.csv, built by scripts/build_mf_snapshot.py
+# ---------------------------------------------------------
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SNAPSHOT_DIR = os.path.join(PROJECT_DIR, "data", "mf")
+MF_NAV_SNAPSHOT = "mf_nav.csv"                     # Tab, Date, Fund, Group, Code, NAV_Regular, NAV_Direct
+SNAPSHOT_META = "meta.json"                         # {"built_at": ..., "errors": {category: {tab: error}}}
+IR_SNAPSHOT_COLS = ["NAV", "Nifty", "Information ratio"]
+
+
+def ir_snapshot_name(category: str) -> str:
+    """Tab, Date, NAV, Nifty, Information ratio for every scheme of the category."""
+    return f"ir_{re.sub(r'[^A-Za-z0-9]+', '_', category).strip('_').lower()}.csv"
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _read_snapshot(name: str, mtime: float) -> pd.DataFrame:
+    """mtime is only part of the cache key: a new copy on disk is read again."""
+    return pd.read_csv(os.path.join(SNAPSHOT_DIR, name), dtype={"Tab": str}, parse_dates=["Date"])
+
+
+def read_snapshot(name: str):
+    """The saved copy as a DataFrame, or None if it isn't there / can't be read."""
+    path = os.path.join(SNAPSHOT_DIR, name)
+    try:
+        return _read_snapshot(name, os.path.getmtime(path))
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def snapshot_meta() -> dict:
+    try:
+        with open(os.path.join(SNAPSHOT_DIR, SNAPSHOT_META), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+def use_live() -> bool:
+    """True after the user pressed "Load latest from Google Sheets" (this session only)."""
+    try:
+        return bool(st.session_state.get("mf_live"))
+    except Exception:                                        # noqa: BLE001
+        return False
 
 
 
@@ -127,10 +179,21 @@ def _fund_frame(tab: str, raw: pd.DataFrame, info: dict) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(show_spinner="Loading mutual fund NAVs from Google Sheets...", ttl=3600)
 def load_mf_history(fund_tab: str = ONLY_FUND):
     """One fund of MF_NAV_History (tab name from FUND_TABS), both plans. Returns (df, source, error).
-    df columns: Date, Fund, Group, Code, NAV_Regular, NAV_Direct."""
+    df columns: Date, Fund, Group, Code, NAV_Regular, NAV_Direct. Saved copy first (fast), else live."""
+    if not use_live():
+        snap = read_snapshot(MF_NAV_SNAPSHOT)
+        if snap is not None:
+            df = snap[snap["Tab"] == fund_tab].drop(columns="Tab").sort_values("Date").reset_index(drop=True)
+            if len(df):
+                return df, "snapshot", None
+    return load_mf_history_live(fund_tab)
+
+
+@st.cache_data(show_spinner="Loading mutual fund NAVs from Google Sheets...", ttl=3600)
+def load_mf_history_live(fund_tab: str = ONLY_FUND):
+    """Live download of one MF_NAV_History tab (slow). Same return as load_mf_history()."""
     cache_file = _cache_file(fund_tab)
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -163,7 +226,6 @@ def load_mf_history(fund_tab: str = ONLY_FUND):
 #      A Date | B NAV - Regular Growth | C NIFTY 50 Close | D, E daily log growth | F D − E
 #      G Tracking error | H fund 1Y return | I Nifty 1Y return | J (H − I) × 100 | K Info. ratio = J ÷ G × 100
 # ---------------------------------------------------------
-PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IR_COLS = ["NAV", "Nifty", "Fund 1Y Return (%)", "Nifty 1Y Return (%)", "Excess 1Y Return (%)", "Tracking error",
            "Information ratio"]
 
@@ -203,20 +265,67 @@ def _ir_frame(raw: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# ---------------------------------------------------------
+# Which schemes exist: read from each workbook's "IR Summary" tab (its "Tab" column), NOT from the fixed list
+# in src/ir_sheets.py. Delete a scheme's tab (and its row in IR Summary) and it disappears from the page;
+# add a tab + summary row and it appears. A deleted tab can't be detected by downloading it: Google then
+# returns the FIRST sheet of the workbook instead of an error.
+# ---------------------------------------------------------
+TAB_LIST_MINUTES = 10                    # how long the scheme list is remembered
+
+
+@st.cache_data(show_spinner=False, ttl=TAB_LIST_MINUTES * 60)
+def _tabs_from_summary(sheet_id: str, summary_gid: int) -> list:
+    """Tab names, in order, from the "Tab" column of the IR Summary tab."""
+    raw = _ragged_csv(_csv_text(summary_gid, sheet_id))
+    for r in range(min(len(raw), 15)):
+        cols = np.flatnonzero(raw.iloc[r].astype(str).str.strip().str.lower().eq("tab").to_numpy())
+        if len(cols):
+            names = [str(x).strip() for x in raw.iloc[r + 1:, cols[0]]]
+            names = [n for n in names if re.search(r"\(\d+\)$", n)]          # "<AMC> (<AMFI code>)"
+            if names:
+                return list(dict.fromkeys(names))
+    raise ValueError("no 'Tab' column with scheme names in the IR Summary tab")
+
+
+def current_tabs(category: str) -> dict:
+    """{tab name: gid or None} of the schemes that exist NOW, in the summary's order. gid comes from
+    src/ir_sheets.py; a new tab that isn't there yet (None) is downloaded by its name. If the summary can't
+    be read, the fixed list in src/ir_sheets.py is used."""
+    wb = IR_WORKBOOKS[category]
+    try:
+        names = _tabs_from_summary(wb["sheet_id"], wb["summary_gid"])
+    except Exception:                                        # noqa: BLE001
+        return dict(wb["tabs"])
+    return {n: wb["tabs"].get(n) for n in names}
+
+
 @st.cache_data(show_spinner="Loading the Information ratio from Google Sheets...", ttl=3600, max_entries=64)
-def _ir_live(sheet_id: str, gid: int) -> pd.DataFrame:
+def _ir_live(sheet_id: str, gid, name: str = None) -> pd.DataFrame:
     """Live download of one IR tab. Only a SUCCESS is cached (an exception is never cached, so a failed try
     is retried on the next page load instead of being remembered for an hour)."""
+    try:
+        return _ir_fast(sheet_id, gid, name)
+    except Exception:                                        # noqa: BLE001
+        if gid is None:
+            raise
     return _ir_frame(_ragged_csv(_csv_text(gid, sheet_id)))
 
 
 def load_ir_sheet(category: str = DEFAULT_IR_CATEGORY, tab: str = DEFAULT_IR_TAB):
     """One scheme's IR tab. Returns (df indexed by Date with IR_COLS, source, error).
-    source = live / saved / backup / none."""
+    source = snapshot / live / saved / backup / none."""
+    if not use_live():
+        snap = read_snapshot(ir_snapshot_name(category))
+        if snap is not None:
+            rows = snap[snap["Tab"] == tab]
+            if rows["Information ratio"].notna().any():
+                df = rows.set_index("Date")[IR_SNAPSHOT_COLS].sort_index().reindex(columns=IR_COLS)
+                return df, "snapshot", None
     wb = IR_WORKBOOKS[category]
     cache_file, backup_csv = ir_files(category, tab)
     try:
-        df = _ir_live(wb["sheet_id"], wb["tabs"][tab])
+        df = _ir_live(wb["sheet_id"], current_tabs(category).get(tab, wb["tabs"].get(tab)), tab)
         try:
             os.makedirs(os.path.dirname(cache_file), exist_ok=True)
             df.to_pickle(cache_file)
@@ -567,47 +676,470 @@ def _category_file(category: str) -> str:
     return os.path.join(SHEET_CACHE_DIR, f"ir_category_{_slug(category)}.pkl")
 
 
-def _download_ir(sheet_id: str, gid: int):
+GVIZ_QUERY = "select A,B,C,K"           # Date, NAV, NIFTY 50, Info. ratio: the only columns the signals need
+LIVE_WORKERS = 16                        # tabs downloaded at the same time
+DISK_FRESH_HOURS = 6                     # a download kept on disk is reused (no Google call) for this long
+
+
+def _fast_dates(col: pd.Series) -> pd.Series:
+    """dd-mm-yyyy / yyyy-mm-dd / dd/mm/yyyy / dd-Mon-yyyy in one vectorised step; anything else (or a column that
+    doesn't fit one format almost everywhere) goes to the careful row-by-row parse_dates()."""
+    txt = col.astype(str).str.strip()
+    filled = txt[txt.ne("") & txt.ne("nan")]
+    for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y"):
+        d = pd.to_datetime(txt, format=fmt, errors="coerce")
+        if len(filled) and d.notna().sum() >= 0.995 * len(filled):
+            return d
+    return parse_dates(col)
+
+
+def _ir_fast(sheet_id: str, gid, name: str = None) -> pd.DataFrame:
+    """Only columns A, B, C, K of one IR tab (Google's query endpoint): a fraction of the full CSV export.
+    By gid if known, else by tab name."""
+    which = f"gid={gid}" if gid is not None else f"sheet={requests.utils.quote(str(name))}"
+    url = (f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&{which}"
+           f"&tq={requests.utils.quote(GVIZ_QUERY)}")
+    r = requests.get(url, timeout=(6, 40), headers={"User-Agent": "Mozilla/5.0"})
+    if r.status_code != 200 or "text/html" in r.headers.get("Content-Type", ""):
+        raise ValueError(f"query endpoint HTTP {r.status_code}")
+    raw = _ragged_csv(r.text)
+    if raw.shape[1] < 4:
+        raise ValueError("query endpoint returned fewer than 4 columns")
+    df = pd.DataFrame({"Date": _fast_dates(raw.iloc[:, 0]), "NAV": _num(raw.iloc[:, 1]),
+                       "Nifty": _num(raw.iloc[:, 2]), "Information ratio": _num(raw.iloc[:, 3])})
+    df = df.dropna(subset=["Date"]).dropna(subset=["NAV", "Information ratio"], how="all")
+    df = df.drop_duplicates("Date", keep="last").set_index("Date").sort_index()
+    if len(df) < 50 or df["Information ratio"].dropna().empty:
+        raise ValueError("query endpoint gave no IR values")
+    return df
+
+
+def _download_ir(sheet_id: str, gid, name: str = None):
     """One tab → DataFrame (NAV, Nifty, Information ratio), or the error text.
-    Runs in a worker thread: no Streamlit calls here."""
+    Fast 4-column download first; the full CSV export only if that fails. Runs in a worker thread."""
+    try:
+        return _ir_fast(sheet_id, gid, name)
+    except Exception as e:                                   # noqa: BLE001
+        if gid is None:
+            return f"couldn't download the tab by its name ({str(e)[:80]})"
     try:
         return _ir_frame(_ragged_csv(_csv_text(gid, sheet_id)))[["NAV", "Nifty", "Information ratio"]]
     except Exception as e:                                   # noqa: BLE001
         return str(e)[:120]
 
 
-@st.cache_data(show_spinner="Loading the Information ratio of every scheme in the category...", ttl=3600)
-def _category_ir_live(sheet_id: str, tabs: tuple) -> tuple:
-    """({tab: DataFrame}, {tab: error}) for every (tab, gid) in `tabs`, downloaded 8 at a time."""
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        got = dict(zip([t for t, _ in tabs], pool.map(lambda tg: _download_ir(sheet_id, tg[1]), tabs)))
-    frames = {t: v for t, v in got.items() if isinstance(v, pd.DataFrame)}
-    errors = {t: v for t, v in got.items() if not isinstance(v, pd.DataFrame)}
-    if not frames:
-        raise ValueError(next(iter(errors.values()), "no IR values in any tab"))
-    return frames, errors
+@st.cache_data(show_spinner=False, ttl=DISK_FRESH_HOURS * 3600)
+def _many_ir_live(jobs: tuple) -> dict:
+    """jobs = ((category, tab, sheet_id, gid), ...) → {category: ({tab: DataFrame}, {tab: error})}.
+    Every tab of every category in ONE pool, LIVE_WORKERS at a time."""
+    with ThreadPoolExecutor(max_workers=LIVE_WORKERS) as pool:
+        got = list(pool.map(lambda j: _download_ir(j[2], j[3], j[1]), jobs))
+    out = {}
+    for (cat, tab, _, _), res in zip(jobs, got):
+        frames, errors = out.setdefault(cat, ({}, {}))
+        if isinstance(res, pd.DataFrame):
+            frames[tab] = res
+        else:
+            errors[tab] = res
+    return out
+
+
+def _read_category_file(category: str, max_age_hours=None):
+    """(frames, errors, age in hours) of the last download kept on disk, or None."""
+    path = _category_file(category)
+    try:
+        age = (time.time() - os.path.getmtime(path)) / 3600
+        if max_age_hours is not None and age > max_age_hours:
+            return None
+        obj = pd.read_pickle(path)
+        frames, errors = obj if isinstance(obj, tuple) else (obj, {})      # older copies were frames only
+        return (frames, errors, age) if frames else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def load_categories_ir(categories) -> dict:
+    """{category: (frames, errors, source)} for several categories at once.
+    Order: saved copy in data/mf → download from the last few hours on disk → live (all tabs in parallel)
+    → older download on disk."""
+    live = use_live()
+    out, need = {}, []
+    tabs_now = {cat: current_tabs(cat) for cat in categories}          # deleted schemes are not in here
+    for cat in categories:
+        now = tabs_now[cat]
+        if not live:
+            snap = read_snapshot(ir_snapshot_name(cat))
+            if snap is not None and len(snap):
+                frames = {t: g.set_index("Date")[IR_SNAPSHOT_COLS].sort_index()
+                          for t, g in snap.groupby("Tab", sort=False) if t in now}
+                errors = {t: e for t, e in snapshot_meta().get("errors", {}).get(cat, {}).items()
+                          if t in now and t not in frames}
+                errors.update({t: "new tab: not in the saved copy yet (press “Load latest”)"
+                               for t in now if t not in frames and t not in errors})
+                out[cat] = (frames, errors, "snapshot")
+                continue
+            recent = _read_category_file(cat, DISK_FRESH_HOURS)
+            if recent and all(t in recent[0] or t in recent[1] for t in now):   # no new tab since then
+                out[cat] = ({t: f for t, f in recent[0].items() if t in now},
+                            {t: e for t, e in recent[1].items() if t in now}, "recent")
+                continue
+        need.append(cat)
+    if need:
+        jobs = tuple((cat, tab, IR_WORKBOOKS[cat]["sheet_id"], gid)
+                     for cat in need for tab, gid in tabs_now[cat].items())
+        with st.spinner(f"Downloading {len(jobs)} schemes from Google Sheets "
+                        f"({', '.join(PREFIX_OF_GROUP.get(c, c) for c in need)}, only the 4 columns needed)..."):
+            try:
+                got = _many_ir_live(jobs)
+            except Exception as e:                           # noqa: BLE001
+                got = {c: ({}, {"(all tabs)": str(e)[:160]}) for c in need}
+        for cat in need:
+            frames, errors = got.get(cat, ({}, {"(all tabs)": "not downloaded"}))
+            if frames:
+                try:
+                    os.makedirs(SHEET_CACHE_DIR, exist_ok=True)
+                    pd.to_pickle((frames, errors), _category_file(cat))
+                except OSError:
+                    pass
+                out[cat] = (frames, errors, "live")
+                continue
+            old = _read_category_file(cat)
+            out[cat] = (({t: f for t, f in old[0].items() if t in tabs_now[cat]}, errors, "saved") if old
+                        else ({}, errors, "none"))
+    return out
 
 
 def load_category_ir(category: str) -> tuple:
-    """({tab: DataFrame NAV / Nifty / Information ratio}, {tab: error}, source).
-    Falls back to the last complete download kept on disk."""
-    wb = IR_WORKBOOKS[category]
-    path = _category_file(category)
+    """({tab: DataFrame NAV / Nifty / Information ratio}, {tab: error}, source) for one category."""
+    return load_categories_ir([category])[category]
+
+
+# ---------------------------------------------------------
+# Regular-Growth NAVs for the 1-year return of every signal:
+# "MF NAV History - LargeMidSmall Cap Regular Growth.xlsx" on Google Drive, tabs "Large Cap", "Mid Cap",
+# "Small Cap": one row per date, one column per fund, header = scheme name + "(AMFI code)".
+# Matched to the IR tabs by the AMFI code in brackets ("Axis (112277)").
+# ---------------------------------------------------------
+REG_NAV_FILE_ID = "1_sgV74wpC2U92WAdcMlYxadFEs2_BtZn"
+REG_NAV_LINK = f"https://docs.google.com/spreadsheets/d/{REG_NAV_FILE_ID}/edit"
+REG_NAV_URLS = [f"https://drive.usercontent.google.com/download?id={REG_NAV_FILE_ID}&export=download&confirm=t",
+                f"https://drive.google.com/uc?export=download&id={REG_NAV_FILE_ID}",
+                f"https://docs.google.com/spreadsheets/d/{REG_NAV_FILE_ID}/export?format=xlsx"]
+REG_NAV_SHEETS = ["Large Cap", "Mid Cap", "Small Cap"]
+REG_NAV_SNAPSHOT = "regular_nav.csv"                # wide: Date + one column per AMFI code
+REG_NAV_CACHE = os.path.join(SHEET_CACHE_DIR, "regular_nav.pkl")
+RETURN_YEARS = 1
+
+
+def amfi_code(name) -> int | None:
+    """'Axis (112277)' → 112277."""
+    m_ = re.search(r"\((\d{5,7})\)\s*$", str(name))
+    return int(m_.group(1)) if m_ else None
+
+
+def parse_regular_nav_xlsx(content: bytes) -> pd.DataFrame:
+    """The workbook → one wide frame: index = Date, columns = AMFI code (int), values = NAV."""
+    book = pd.read_excel(io.BytesIO(content), sheet_name=None, header=None, engine="openpyxl")
+    parts = []
+    for name, raw in book.items():
+        if name.strip() not in REG_NAV_SHEETS or raw.empty:
+            continue
+        hdr = next((r for r in range(min(len(raw), 10)) if str(raw.iat[r, 0]).strip().lower() == "date"), None)
+        if hdr is None:
+            continue
+        codes = [amfi_code(c) for c in raw.iloc[hdr]]
+        body = raw.iloc[hdr + 1:]
+        first = body.iloc[:, 0]
+        dates = pd.to_datetime(first, errors="coerce") if pd.api.types.is_datetime64_any_dtype(first) \
+            else _fast_dates(first.astype(str))
+        keep = [i for i, c in enumerate(codes) if i > 0 and c is not None]
+        df = body.iloc[:, keep].apply(_num)
+        df.columns = [codes[i] for i in keep]
+        df.index = dates
+        parts.append(df[df.index.notna()])
+    if not parts:
+        raise ValueError(f"no {', '.join(REG_NAV_SHEETS)} tab with a 'Date' header in the NAV workbook")
+    wide = pd.concat(parts, axis=1)
+    wide = wide.loc[:, ~wide.columns.duplicated()]
+    return wide[~wide.index.duplicated(keep="last")].sort_index()
+
+
+@st.cache_data(show_spinner="Downloading the Regular-Growth NAV workbook (about 2 MB)...", ttl=DISK_FRESH_HOURS * 3600)
+def _regular_nav_live() -> pd.DataFrame:
+    errs = []
+    for url in REG_NAV_URLS:
+        try:
+            r = requests.get(url, timeout=(8, 90), headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200 and r.content[:2] == b"PK":            # an .xlsx is a zip file
+                return parse_regular_nav_xlsx(r.content)
+            errs.append(f"HTTP {r.status_code}" + (" (sign-in page: share the file 'Anyone with the link')"
+                                                   if b"<html" in r.content[:500].lower() else ""))
+        except Exception as e:                               # noqa: BLE001
+            errs.append(str(e)[:80])
+    raise ValueError("; ".join(dict.fromkeys(errs)))
+
+
+def load_regular_nav():
+    """(wide NAV frame, source, error). Saved copy in data/mf → download from the last few hours on disk →
+    live download → older download on disk."""
+    if not use_live():
+        snap = read_snapshot(REG_NAV_SNAPSHOT)
+        if snap is not None and len(snap):
+            wide = snap.set_index("Date")
+            wide.columns = [int(c) for c in wide.columns]
+            return wide, "snapshot", None
+        try:
+            if (time.time() - os.path.getmtime(REG_NAV_CACHE)) / 3600 <= DISK_FRESH_HOURS:
+                return pd.read_pickle(REG_NAV_CACHE), "recent", None
+        except Exception:                                    # noqa: BLE001
+            pass
     try:
-        frames, errors = _category_ir_live(wb["sheet_id"], tuple(wb["tabs"].items()))
-        if all("1 year" in e for e in errors.values()):     # only young schemes missing = a complete download
-            try:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                pd.to_pickle(frames, path)
-            except OSError:
-                pass
-        return frames, errors, "live"
+        wide = _regular_nav_live()
+        try:
+            os.makedirs(SHEET_CACHE_DIR, exist_ok=True)
+            wide.to_pickle(REG_NAV_CACHE)
+        except OSError:
+            pass
+        return wide, "live", None
     except Exception as e:                                   # noqa: BLE001
-        err = str(e)[:160]
-    try:
-        return pd.read_pickle(path), {"(all tabs)": err}, "saved"
-    except Exception:                                        # noqa: BLE001
-        return {}, {"(all tabs)": err}, "none"
+        err = str(e)[:200]
+        try:
+            return pd.read_pickle(REG_NAV_CACHE), "saved", err
+        except Exception:                                    # noqa: BLE001
+            return pd.DataFrame(), "none", err
+
+
+def one_year_return(nav: pd.Series, start, years: int = RETURN_YEARS) -> dict:
+    """Return from the NAV on the signal day (last NAV on or before it) to the last NAV on or before the same
+    day `years` later. If that day hasn't come yet: return up to the latest NAV, marked "so far"."""
+    out = {"NAV on signal": np.nan, "End date": None, "NAV at end": np.nan, "1-yr return": np.nan, "Period": "no NAV"}
+    s = nav.dropna()
+    start = pd.Timestamp(start)
+    before = s[s.index <= start]
+    if before.empty or (start - before.index[-1]).days > 7:
+        return out
+    n0 = float(before.iloc[-1])
+    target = start + pd.DateOffset(years=years)
+    full = s.index[-1] >= target
+    end = s[s.index <= target] if full else s
+    d1, n1 = end.index[-1], float(end.iloc[-1])
+    months = (d1.year - start.year) * 12 + d1.month - start.month
+    out.update({"NAV on signal": n0, "End date": d1.date(), "NAV at end": n1, "1-yr return": n1 / n0 - 1,
+                "Period": f"{years} year" if full else f"so far ({months} mo)"})
+    return out
+
+
+# ---------------------------------------------------------
+# FIND SIGNAL: pick a date → every LC / MC / SC scheme that has a BUY / SELL signal on that date, and at which σ.
+#   Same rule as the multi-scheme section: x̄ and σ = mean / std dev of every IR value of every scheme in the
+#   category; BUY = IR crosses below x̄ − kσ, SELL = crosses above x̄ + kσ (limit_signals).
+#   A signal is ACTIVE on the date if it fired on or before it and the IR has not come back to x̄ since
+#   (that is also when limit_signals re-arms). For each scheme the deepest active level is shown.
+# ---------------------------------------------------------
+FIND_LIMITS = ["Whole history (same as the chart below)", "Only data up to that date"]
+FIND_SHOW = ["Active on that date", "Generated on that date only"]
+FIND_STALE_DAYS = 10                    # a scheme whose last IR is older than this before the date is skipped
+FIND_LEVELS = [0.0] + CAT_SD_LEVELS      # 0 = x̄ itself: BUY x̄ = IR crossed below the mean, SELL x̄ = above it
+
+
+def _lvl(k: float) -> str:
+    """0 → 'x̄', 1.5 → '1.5σ'."""
+    return "x̄" if k == 0 else f"{k:g}σ"
+
+
+@st.cache_data(show_spinner="Finding the signals...", max_entries=32)
+def _find_in_category(category: str, live: bool, day, levels: tuple, known_then: bool, confirmed: bool,
+                      _frames: dict, tabs: tuple = ()) -> tuple:
+    """(rows, x̄, σ) for one category. `live` and `tabs` (the schemes in _frames) are only part of the cache
+    key, so deleting / adding a scheme gives a fresh answer."""
+    day = pd.Timestamp(day)
+    ir_of = {t: f["Information ratio"].dropna().sort_index() for t, f in _frames.items()}
+    ir_of = {t: v for t, v in ir_of.items() if len(v)}
+    pooled = pd.concat([v[v.index <= day] if known_then else v for v in ir_of.values()], ignore_index=True)
+    if len(pooled) < 2:
+        return [], np.nan, np.nan
+    xbar, sd = float(pooled.mean()), float(pooled.std())
+    rows = []
+    for tab, v in ir_of.items():
+        vv = v[v.index <= day]
+        if vv.empty or (day - vv.index[-1]).days > FIND_STALE_DAYS:
+            continue
+        x = vv.to_numpy(dtype=float)
+        mid = pd.Series(xbar, index=vv.index)
+        active = {"BUY": [], "SELL": []}
+        cross_levels = levels if not confirmed else [k for k in levels if k == 0]   # x̄ is always "crosses"
+        if cross_levels:
+            # same result as limit_signals, without the day-by-day loop: after the LAST day the IR was at /
+            # beyond x̄, the first day past x̄ ∓ kσ is the signal, and it is still active (never back to x̄)
+            for side, at_mean, beyond in (("BUY", x >= xbar, lambda k: x < xbar - k * sd),
+                                          ("SELL", x <= xbar, lambda k: x > xbar + k * sd)):
+                back = np.flatnonzero(at_mean)
+                start = back[-1] + 1 if len(back) else 0
+                for k in cross_levels:
+                    hit = np.flatnonzero(beyond(k)[start:])
+                    if len(hit):
+                        i = start + hit[0]
+                        active[side].append((k, vv.index[i], x[i]))
+        if confirmed:
+            for k in [k for k in levels if k > 0]:
+                raw = limit_signals(vv, mid - k * sd, mid + k * sd, mid, True)
+                for side in ("BUY", "SELL"):
+                    pos = [i for s_, i in raw if s_ == side]
+                    if not pos:
+                        continue
+                    i = pos[-1]
+                    after = x[i + 1:]
+                    back = (after >= xbar).any() if side == "BUY" else (after <= xbar).any()
+                    if not back:
+                        active[side].append((k, vv.index[i], x[i]))
+        for side, hits in active.items():
+            if not hits:
+                continue
+            k, fired, ir_fired = max(hits, key=lambda h: h[0])            # deepest level still active
+            ir_now = x[-1]
+            rows.append({
+                "Category": category, "Scheme": tab, "Side": side, "σ level": k,
+                "Signal": f"{side} {_lvl(k)}",
+                "All active levels": ", ".join(_lvl(h[0]) for h in sorted(hits)),
+                "Generated on": fired.date(), "New that day": fired == vv.index[-1],
+                "Days since": int((vv.index[-1] - fired).days),
+                "IR on date": ir_now, "IR date": vv.index[-1].date(),
+                "z (σ from x̄)": (ir_now - xbar) / sd if sd else np.nan,
+                "Limit": xbar - k * sd if side == "BUY" else xbar + k * sd,
+                "IR when generated": ir_fired,
+            })
+    return rows, xbar, sd
+
+
+def render_find_signal():
+    section("Find signal", "Pick a date: which Large / Mid / Small Cap schemes had a BUY or SELL signal from the "
+            "IR then, and at which std dev (σ)?", "🔎", EMERALD)
+    with st.form("mf_find_form", border=True):
+        c1, c2, c3 = st.columns([1.1, 2, 2.2], vertical_alignment="bottom")
+        day = c1.date_input("📅 Date", value=LAST_DATE, max_value=max(LAST_DATE, pd.Timestamp.today().date()),
+                            format="DD-MM-YYYY", key="mf_find_day")
+        cats = c2.multiselect("Categories", IR_CATEGORIES, default=IR_CATEGORIES, key="mf_find_cats",
+                              format_func=lambda c: f"{PREFIX_OF_GROUP.get(c, c)} · {c}")
+        levels = c3.multiselect("x̄ / std dev (σ) levels", FIND_LEVELS, default=CAT_SD_LEVELS, key="mf_find_levels",
+                                format_func=lambda k: "x̄ (mean)" if k == 0 else f"± {k:g}σ",
+                                help="x̄ = the IR crossed the mean (BUY below, SELL above) and hasn't come back; with x̄ picked "
+                                     "every scheme shows up (each is either below or above its mean). "
+                                     "± kσ = it crossed x̄ − kσ (BUY) or x̄ + kσ (SELL). Each scheme shows its "
+                                     "deepest level.")
+        c4, c5, c6, c7 = st.columns([1.5, 1.6, 1.4, 1.1], vertical_alignment="bottom")
+        show = c4.selectbox("Show signals", FIND_SHOW, key="mf_find_show",
+                            help="Active = generated on or before the date and the IR hasn't come back to x̄ since. "
+                                 "Generated on that date only = fired exactly that day.")
+        lim = c5.selectbox("x̄ and σ from", FIND_LIMITS, key="mf_find_lim",
+                           help="Whole history = same limits as the chart below (they already know the future). "
+                                "Only data up to that date = what you would have known on that day.")
+        sig_day = c6.selectbox("Signal on", SIGNAL_DAYS, key="mf_find_sigday",
+                               help="Crosses the limit = the first day past it. Confirmed = the first day the IR "
+                                    "comes back inside the limit.")
+        go_ = c7.form_submit_button("🔎 Find signal", type="primary", width="stretch")
+    if go_:
+        st.session_state["mf_find_run"] = True
+    if not st.session_state.get("mf_find_run"):
+        st.caption("Pick a date and press **Find signal**.")
+        return
+    if not cats or not levels:
+        note("Pick at least one category and one σ level.", AMBER, "👆")
+        return
+
+    rows, limits, problems = [], [], []
+    loaded = load_categories_ir(cats)
+    for cat in cats:
+        frames, errors, source = loaded[cat]
+        if not frames:
+            problems.append(f"{cat}: couldn't load ({html.escape(str(next(iter(errors.values()), '')))})")
+            continue
+        r, xbar, sd = _find_in_category(cat, use_live(), day, tuple(sorted(levels)), lim == FIND_LIMITS[1],
+                                        sig_day == SIGNAL_DAYS[1], frames, tuple(sorted(frames)))
+        rows += r
+        limits.append((cat, xbar, sd))
+    for p_ in problems:
+        note(p_, BAD, "⛔")
+    res = pd.DataFrame(rows)
+    if len(res) and show == FIND_SHOW[1]:
+        res = res[res["New that day"]]
+    if res.empty:
+        note(f"No scheme had {'a new' if show == FIND_SHOW[1] else 'an active'} BUY / SELL signal on "
+             f"{day:%d %b %Y} at {', '.join(_lvl(k) for k in sorted(levels))}.", INDIGO, "🔎")
+    else:
+        res = res.sort_values(["Side", "Category", "σ level", "z (σ from x̄)"],
+                              ascending=[True, True, False, True]).reset_index(drop=True)
+        # 1-year return of every signal, from the Regular-Growth NAV workbook (matched by AMFI code)
+        nav_wide, nav_source, nav_err = load_regular_nav()
+        rets = []
+        for tab, fired in zip(res["Scheme"], res["Generated on"]):
+            code = amfi_code(tab)
+            rets.append(one_year_return(nav_wide[code], fired) if code in nav_wide.columns
+                        else {"Period": "NAV file not loaded" if nav_wide.empty else "not in NAV file"})
+        ret_cols = ["NAV on signal", "End date", "NAV at end", "1-yr return", "Period"]
+        rets = pd.DataFrame(rets, index=res.index).reindex(columns=ret_cols)    # columns exist even if all blank
+        rets["Period"] = rets["Period"].fillna("no NAV")
+        res = pd.concat([res, rets], axis=1)
+        full = res["Period"].eq(f"{RETURN_YEARS} year")
+        res["Signal right?"] = np.where(~full, "", np.where((res["Side"] == "BUY") == (res["1-yr return"] > 0),
+                                                            "✅", "❌"))
+        if nav_wide.empty:
+            note(f"Couldn't load the <a href='{REG_NAV_LINK}' target='_blank'>Regular-Growth NAV workbook</a> "
+                 f"({html.escape(str(nav_err))}), so the 1-year returns are blank.", BAD, "⛔")
+        elif nav_source == "saved":
+            note(f"The NAV workbook couldn't be reached ({html.escape(str(nav_err))}); the returns use the last "
+                 "copy downloaded.", AMBER, "⚠️")
+        n_buy, n_sell = int((res["Side"] == "BUY").sum()), int((res["Side"] == "SELL").sum())
+        kpi_row([dict(label="Date", value=f"{day:%d %b %Y}", icon="📅", accent=VIOLET),
+                 dict(label="BUY signals", value=f"{n_buy}", tone="good", icon="▲", accent=GOOD,
+                      delta=" · ".join(f"{PREFIX_OF_GROUP.get(c, c)} {int(((res['Side'] == 'BUY') & (res['Category'] == c)).sum())}"
+                                       for c in cats)),
+                 dict(label="SELL signals", value=f"{n_sell}", tone="bad", icon="▼", accent=BAD,
+                      delta=" · ".join(f"{PREFIX_OF_GROUP.get(c, c)} {int(((res['Side'] == 'SELL') & (res['Category'] == c)).sum())}"
+                                       for c in cats)),
+                 dict(label="New that day", value=f"{int(res['New that day'].sum())}", icon="🆕", accent=EMERALD)])
+
+        def _avg(side):
+            r_ = res.loc[full & res["Side"].eq(side), "1-yr return"].dropna()
+            right = res.loc[full & res["Side"].eq(side), "Signal right?"].eq("✅")
+            return (f"{r_.mean():+.1%}" if len(r_) else "—",
+                    f"{len(r_)} with a full year · {right.mean():.0%} right" if len(r_) else "no full year yet")
+        b_val, b_sub = _avg("BUY")
+        s_val, s_sub = _avg("SELL")
+        kpi_row([dict(label="Avg 1-yr return after BUY", value=b_val, icon="▲", accent=GOOD, delta=b_sub,
+                      tone="good" if b_val.startswith("+") else "bad" if b_val.startswith("-") else "neutral"),
+                 dict(label="Avg 1-yr return after SELL", value=s_val, icon="▼", accent=BAD, delta=s_sub,
+                      tone="good" if s_val.startswith("-") else "bad" if s_val.startswith("+") else "neutral")])
+        view = res.drop(columns=["Side", "σ level", "Signal"]).copy()
+        view.insert(0, "Signal", [("▲ " if s_ == "BUY" else "▼ ") + x for s_, x in zip(res["Side"], res["Signal"])])
+        view["Scheme"] = [scheme_name(t) for t in res["Scheme"]]
+        view["New that day"] = ["🆕 yes" if x else "" for x in res["New that day"]]
+        with panel():
+            first = ["Signal", "Category", "Scheme", "Generated on", "1-yr return", "Period", "Signal right?",
+                     "NAV on signal", "End date", "NAV at end"]
+            view = view[first + [c for c in view.columns if c not in first]]
+            st.dataframe(
+                view.style.format({"IR on date": "{:.2f}", "z (σ from x̄)": "{:+.2f}", "Limit": "{:.2f}",
+                                   "IR when generated": "{:.2f}", "1-yr return": "{:+.2%}",
+                                   "NAV on signal": "{:.4f}", "NAV at end": "{:.4f}"}, na_rep="—")
+                .map(lambda s_: f"color:{_BUY_C};font-weight:700" if "BUY" in str(s_)
+                     else f"color:{_SELL_C};font-weight:700" if "SELL" in str(s_) else "", subset=["Signal"])
+                .map(lambda r_: "" if pd.isna(r_) else f"color:{GOOD if r_ > 0 else BAD};font-weight:700",
+                     subset=["1-yr return"]),
+                hide_index=True, width="stretch",
+                column_config={"Generated on": st.column_config.DateColumn(format="DD-MM-YYYY"),
+                               "End date": st.column_config.DateColumn(format="DD-MM-YYYY"),
+                               "IR date": st.column_config.DateColumn(format="DD-MM-YYYY")})
+            st.caption(f"1-yr return = Regular-Growth NAV on the day the signal was generated → NAV {RETURN_YEARS} "
+                       f"year later (last NAV on or before each day), from the <{REG_NAV_LINK}> workbook. "
+                       "“so far” = the year isn't over yet: return up to the latest NAV. ✅ = BUY followed by a "
+                       "rise / SELL followed by a fall over the full year.")
+        st.download_button("⬇️  Download (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"mf_signals_{day:%Y%m%d}.csv", mime="text/csv", key="mf_find_dl")
+    if limits:
+        st.caption("Limits used: " + " · ".join(
+            f"{PREFIX_OF_GROUP.get(c, c)} x̄ {xb:.1f}, σ {sd_:.1f}" for c, xb, sd_ in limits if pd.notna(xb))
+            + f". “IR on date” is the last value on or before {day:%d %b %Y}; schemes with no IR in the "
+            f"{FIND_STALE_DAYS} days before are skipped.")
 
 
 def render_category_signals():
@@ -625,7 +1157,7 @@ def render_category_signals():
         frames, errors, source = load_category_ir(category)
         ir_of = {t: f["Information ratio"].dropna().sort_index() for t, f in frames.items()}
         ir_of = {t: v for t, v in ir_of.items() if len(v)}
-        tabs = [t for t in IR_WORKBOOKS[category]["tabs"] if t in ir_of]
+        tabs = [t for t in current_tabs(category) if t in ir_of]
         key = f"mf_top_tabs_{PREFIX_OF_GROUP.get(category, category)}"
         if key not in st.session_state or not set(st.session_state[key]) <= set(tabs):
             same = [t for t in tabs if scheme_name(t) == scheme_name(DEFAULT_IR_TAB)]
@@ -655,7 +1187,7 @@ def render_category_signals():
     if source == "saved":
         note(f"The <a href='{link}' target='_blank'>{category} IR sheet</a> couldn't be reached; showing the last "
              "copy downloaded.", AMBER, "⚠️")
-    left_out = [t for t in IR_WORKBOOKS[category]["tabs"] if t not in ir_of]
+    left_out = [t for t in current_tabs(category) if t not in ir_of]
     if left_out:
         st.caption("Not in the list (under 1 year of NAVs, or couldn't be loaded): " + ", ".join(left_out) + ".")
 
@@ -855,7 +1387,7 @@ def _pick_scheme() -> tuple:
     with panel():
         c1, c2 = st.columns([1.4, 2], vertical_alignment="bottom")
         category = c1.segmented_control("Category", IR_CATEGORIES, key="mf_ir_cat") or DEFAULT_IR_CATEGORY
-        tabs = list(IR_WORKBOOKS[category]["tabs"])
+        tabs = list(current_tabs(category))
         key = f"mf_ir_tab_{PREFIX_OF_GROUP.get(category, category)}"
         if st.session_state.get(key) not in tabs:                 # first visit, or a tab was removed
             same = [t for t in tabs if scheme_name(t) == scheme_name(DEFAULT_IR_TAB)]   # Nippon India in each
@@ -866,6 +1398,46 @@ def _pick_scheme() -> tuple:
     return category, tab
 
 
+def render_data_source():
+    """Saved copy (fast, default) or live Google Sheets (slow), with a button to switch."""
+    have_copy = read_snapshot(ir_snapshot_name(DEFAULT_IR_CATEGORY)) is not None
+    built = snapshot_meta().get("built_at", "")
+    with panel():
+        c1, c2 = st.columns([3, 1.2], vertical_alignment="center")
+        if use_live():
+            c1.markdown("🌐 **Live from Google Sheets** (slow: every scheme's tab is downloaded).")
+            if c2.button("⚡ Back to the fast saved copy", key="mf_live_off", width="stretch", disabled=not have_copy):
+                st.session_state["mf_live"] = False
+                st.rerun()
+        else:
+            if have_copy:
+                c1.markdown("⚡ **Fast mode**: saved copy of the Google Sheets"
+                            + (f", updated **{html.escape(built)}**" if built else "")
+                            + ". It refreshes automatically every morning.")
+            else:
+                c1.markdown("⏳ No saved copy in <code>data/mf</code> yet, so the data is downloaded live from Google "
+                            "Sheets (slow). Run the <b>Refresh MF data</b> GitHub Action once to make it fast.",
+                            unsafe_allow_html=True)
+            if c2.button("🔄 Load latest from Google Sheets", key="mf_live_on", width="stretch",
+                         help="Downloads every tab live (slow). Use it if you changed the sheets today."):
+                st.session_state["mf_live"] = True
+                _ir_live.clear()
+                _many_ir_live.clear()
+                _tabs_from_summary.clear()
+                _regular_nav_live.clear()
+                try:
+                    os.remove(REG_NAV_CACHE)
+                except OSError:
+                    pass
+                for c in IR_CATEGORIES:
+                    try:
+                        os.remove(_category_file(c))
+                    except OSError:
+                        pass
+                load_mf_history_live.clear()
+                st.rerun()
+
+
 def render_mf_page(asset_dfs, fetch_errors):
     sidebar_nav("mf")
     st.markdown("<style>[data-testid='stSidebar'],[data-testid='stSidebarCollapsedControl'],"
@@ -873,6 +1445,11 @@ def render_mf_page(asset_dfs, fetch_errors):
 
     hero("Mutual Funds", "BUY / SELL signals from the Information ratio, then one scheme in detail: IR, Sharpe "
          "ratio and IR recovery.", page="mf", eyebrow="Mutual Fund")
+
+    render_data_source()
+
+    # FIND SIGNAL: one date → schemes with a BUY / SELL signal in LC, MC and SC
+    render_find_signal()
 
     # 0) TOP: BUY / SELL signals of several schemes on one chart, limits from the whole category
     render_category_signals()
