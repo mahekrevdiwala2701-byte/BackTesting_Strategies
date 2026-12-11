@@ -938,6 +938,7 @@ def one_year_return(nav: pd.Series, start, years: int = RETURN_YEARS) -> dict:
 # ---------------------------------------------------------
 FIND_LIMITS = ["Whole history (same as the chart below)", "Only data up to that date"]
 FIND_SHOW = ["Active on that date", "Generated on that date only"]
+FIND_WINDOW_DAYS = 10                   # show signals generated on the date or up to this many days before it
 FIND_STALE_DAYS = 10                    # a scheme whose last IR is older than this before the date is skipped
 FIND_LEVELS = [0.0] + CAT_SD_LEVELS      # 0 = x̄ itself: BUY x̄ = IR crossed below the mean, SELL x̄ = above it
 
@@ -947,199 +948,465 @@ def _lvl(k: float) -> str:
     return "x̄" if k == 0 else f"{k:g}σ"
 
 
-@st.cache_data(show_spinner="Finding the signals...", max_entries=32)
-def _find_in_category(category: str, live: bool, day, levels: tuple, known_then: bool, confirmed: bool,
-                      _frames: dict, tabs: tuple = ()) -> tuple:
-    """(rows, x̄, σ) for one category. `live` and `tabs` (the schemes in _frames) are only part of the cache
-    key, so deleting / adding a scheme gives a fresh answer."""
+RANK_LEVELS = [1.0, 2.0, 3.0]            # each scheme's OWN x̄ − kσ BUY levels
+
+
+def _zone(z: float) -> str:
+    """z (σ from the scheme's own mean) → zone label, e.g. 'below −2σ'."""
+    if pd.isna(z):
+        return "—"
+    for k in sorted(RANK_LEVELS, reverse=True):
+        if z <= -k:
+            return f"below −{k:g}σ"
+    for k in sorted(RANK_LEVELS, reverse=True):
+        if z >= k:
+            return f"above +{k:g}σ"
+    return "−1σ to +1σ"
+
+
+@st.cache_data(show_spinner="Ranking the schemes...", max_entries=32)
+def _rank_in_category(category: str, live: bool, day, known_then: bool, _frames: dict, tabs: tuple = ()) -> list:
+    """One row per scheme: its IR on the date vs ITS OWN mean / σ (z), and the BUY level it crossed
+    (below x̄ − kσ) in the FIND_WINDOW_DAYS up to the date, if any. `live` / `tabs` are only cache keys."""
     day = pd.Timestamp(day)
-    ir_of = {t: f["Information ratio"].dropna().sort_index() for t, f in _frames.items()}
-    ir_of = {t: v for t, v in ir_of.items() if len(v)}
-    pooled = pd.concat([v[v.index <= day] if known_then else v for v in ir_of.values()], ignore_index=True)
-    if len(pooled) < 2:
-        return [], np.nan, np.nan
-    xbar, sd = float(pooled.mean()), float(pooled.std())
     rows = []
-    for tab, v in ir_of.items():
+    for tab, f in _frames.items():
+        v = f["Information ratio"].dropna().sort_index()
         vv = v[v.index <= day]
-        if vv.empty or (day - vv.index[-1]).days > FIND_STALE_DAYS:
+        if len(vv) < 2 or (day - vv.index[-1]).days > FIND_STALE_DAYS:
+            continue
+        hist = vv if known_then else v                      # data used for this scheme's x̄ and σ
+        xbar, sd = float(hist.mean()), float(hist.std())
+        if not sd:
             continue
         x = vv.to_numpy(dtype=float)
-        mid = pd.Series(xbar, index=vv.index)
-        active = {"BUY": [], "SELL": []}
-        cross_levels = levels if not confirmed else [k for k in levels if k == 0]   # x̄ is always "crosses"
-        if cross_levels:
-            # same result as limit_signals, without the day-by-day loop: after the LAST day the IR was at /
-            # beyond x̄, the first day past x̄ ∓ kσ is the signal, and it is still active (never back to x̄)
-            for side, at_mean, beyond in (("BUY", x >= xbar, lambda k: x < xbar - k * sd),
-                                          ("SELL", x <= xbar, lambda k: x > xbar + k * sd)):
-                back = np.flatnonzero(at_mean)
-                start = back[-1] + 1 if len(back) else 0
-                for k in cross_levels:
-                    hit = np.flatnonzero(beyond(k)[start:])
-                    if len(hit):
-                        i = start + hit[0]
-                        active[side].append((k, vv.index[i], x[i]))
-        if confirmed:
-            for k in [k for k in levels if k > 0]:
-                raw = limit_signals(vv, mid - k * sd, mid + k * sd, mid, True)
-                for side in ("BUY", "SELL"):
-                    pos = [i for s_, i in raw if s_ == side]
-                    if not pos:
-                        continue
-                    i = pos[-1]
-                    after = x[i + 1:]
-                    back = (after >= xbar).any() if side == "BUY" else (after <= xbar).any()
-                    if not back:
-                        active[side].append((k, vv.index[i], x[i]))
-        for side, hits in active.items():
-            if not hits:
+        ir_now = x[-1]
+        # BUY = first day past x̄ − kσ after the IR was last at / above x̄ (same rule as limit_signals)
+        back = np.flatnonzero(x >= xbar)
+        start = back[-1] + 1 if len(back) else 0
+        buy_k, buy_day = None, None
+        for k in RANK_LEVELS:
+            hit = np.flatnonzero(x[start:] < xbar - k * sd)
+            if len(hit):
+                d = vv.index[start + hit[0]]
+                if d == vv.index[-1]:
+                    buy_k, buy_day = k, d                      # deepest level generated ON the date
+        z = (ir_now - xbar) / sd
+        rows.append({"Category": category, "Scheme": tab, "IR on date": ir_now, "IR date": vv.index[-1].date(),
+                     "Scheme mean": xbar, "Scheme σ": sd, "z (σ from own mean)": z, "Zone": _zone(z),
+                     "−1σ": xbar - sd, "−2σ": xbar - 2 * sd, "−3σ": xbar - 3 * sd,
+                     "BUY signal": f"BUY {buy_k:g}σ" if buy_k else "",
+                     "Generated on": buy_day.date() if buy_day is not None else None})
+    return rows
+
+
+# ---------------------------------------------------------
+# Benchmark index per category (daily closes, one Google Sheet each, shared "Anyone with the link → Viewer").
+# The sheets are GOOGLEFINANCE dumps with the date / close in different columns and date formats, so each row
+# is read as: first cell that is a date + the number right after it.
+# ---------------------------------------------------------
+BENCH_SHEETS = {
+    "Large Cap": ("1EHVn5f1isy3SjP4NF_MdZ-IG5NCNXRMSju8a3Sn27ic", 0, "Nifty 50"),
+    "Mid Cap": ("1By1KN8wLjiL84tEp7_XinAWGAAXExABYBLsJz5TiB-s", 0, "Nifty Midcap"),
+    "Small Cap": ("1xwzl_75YssaiWQXJy8S24XOINThnnorSTU5tsZX48Bo", 0, "Nifty Smallcap"),
+}
+FWD_YEARS = (1, 2)                       # forward returns shown in the Find-signal table
+_BENCH_DATE_FMTS = ("%d-%b-%Y", "%d-%b-%y", "%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d")
+
+
+def _bench_date(x):
+    x = str(x).strip()
+    if not x or not any(ch.isdigit() for ch in x):
+        return None
+    for f in _BENCH_DATE_FMTS:
+        try:
+            d = pd.to_datetime(x, format=f)
+            if pd.notna(d):
+                return d
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def _parse_bench(text: str) -> pd.Series:
+    out = {}
+    for row in csv.reader(io.StringIO(text)):
+        for i, c in enumerate(row[:-1]):
+            d = _bench_date(c)
+            if d is None:
                 continue
-            k, fired, ir_fired = max(hits, key=lambda h: h[0])            # deepest level still active
-            ir_now = x[-1]
-            rows.append({
-                "Category": category, "Scheme": tab, "Side": side, "σ level": k,
-                "Signal": f"{side} {_lvl(k)}",
-                "All active levels": ", ".join(_lvl(h[0]) for h in sorted(hits)),
-                "Generated on": fired.date(), "New that day": fired == vv.index[-1],
-                "Days since": int((vv.index[-1] - fired).days),
-                "IR on date": ir_now, "IR date": vv.index[-1].date(),
-                "z (σ from x̄)": (ir_now - xbar) / sd if sd else np.nan,
-                "Limit": xbar - k * sd if side == "BUY" else xbar + k * sd,
-                "IR when generated": ir_fired,
-            })
-    return rows, xbar, sd
+            try:
+                out[d] = float(row[i + 1].replace(",", "").strip())
+            except ValueError:
+                pass
+            break
+    return pd.Series(out, dtype=float).sort_index()
+
+
+BENCH_FILES = {"Large Cap": "large_cap.csv", "Mid Cap": "mid_cap.csv", "Small Cap": "small_cap.csv"}
+BENCH_DIR = os.path.join(PROJECT_DIR, "data", "benchmarks")     # copy kept in the repo (fallback)
+
+
+@st.cache_data(show_spinner="Loading benchmark indices...", ttl=3600)
+def _download_benchmark(category: str) -> pd.Series:
+    """Live download. RAISES on failure, so a failed download is never cached."""
+    sheet_id, gid, _ = BENCH_SHEETS[category]
+    last = None
+    for _try in range(3):
+        try:
+            s = _parse_bench(_csv_text(gid, sheet_id))
+            if len(s):
+                return s
+            last = ValueError("no rows found in the sheet")
+        except Exception as e:                               # noqa: BLE001
+            last = e
+    raise last
+
+
+def load_benchmark(category: str) -> tuple:
+    """(daily closes, warning text). Live sheet → last good download on disk → copy in data/benchmarks."""
+    if category not in BENCH_SHEETS:
+        return pd.Series(dtype=float), "no benchmark sheet"
+    cache = os.path.join(SHEET_CACHE_DIR, f"bench_{BENCH_FILES[category]}")
+    try:
+        s = _download_benchmark(category)
+        try:
+            os.makedirs(SHEET_CACHE_DIR, exist_ok=True)
+            s.rename_axis("Date").rename("Close").to_frame().to_csv(cache)
+        except OSError:
+            pass
+        return s, ""
+    except Exception as e:                                   # noqa: BLE001
+        err = str(e)[:120]
+    for path, label in ((cache, "the last download"), (os.path.join(BENCH_DIR, BENCH_FILES[category]),
+                                                       "the copy in data/benchmarks")):
+        try:
+            s = pd.read_csv(path, parse_dates=["Date"]).set_index("Date")["Close"].dropna().sort_index()
+            if len(s):
+                return s, f"live sheet not reachable ({err}); using {label} (up to {s.index[-1]:%d-%m-%Y})"
+        except Exception:                                    # noqa: BLE001
+            continue
+    return pd.Series(dtype=float), f"couldn't load ({err})"
+
+
+def forward_return_from(series: pd.Series, start, years: int) -> float:
+    """Return from the last value on / before `start` to the last value on / before `start` + years.
+    NaN if that day hasn't come yet or there is no data near `start`."""
+    s = series.dropna()
+    start = pd.Timestamp(start)
+    if s.empty or s.index[0] > start or (start - s.index[s.index <= start][-1]).days > 7:
+        return np.nan
+    target = start + pd.DateOffset(years=years)
+    if s.index[-1] < target:
+        return np.nan
+    return float(s.asof(target) / s.asof(start) - 1)
+
+
+def forward_end_date(series: pd.Series, start, years: int):
+    """Date the forward return ends on: last value on / before start + years (that date itself if not reached)."""
+    target = pd.Timestamp(start) + pd.DateOffset(years=years)
+    s = series.dropna()
+    if len(s) and s.index[-1] >= target:
+        return s.index[s.index <= target][-1].date()
+    return target.date()
+
+
+# ---------------------------------------------------------
+# Daily Excel: the rank / z / BUY signal of every scheme on EVERY trading day in a range, with its forward
+# 1Y / 2Y returns vs the category benchmark. Same rules as the "Scheme rank on a date" table.
+# ---------------------------------------------------------
+def _fwd_returns(series: pd.Series, days: pd.DatetimeIndex, years: int) -> tuple:
+    """(end dates, returns) from the last value on / before each day to the last on / before day + years."""
+    s = series.dropna().sort_index()
+    n = len(days)
+    if s.empty:
+        return [None] * n, np.full(n, np.nan)
+    idx, vals = s.index.values, s.to_numpy(dtype=float)
+    i0 = np.searchsorted(idx, days.values, side="right") - 1
+    targets = days + pd.DateOffset(years=years)
+    i1 = np.searchsorted(idx, targets.values, side="right") - 1
+    ok = (i0 >= 0) & (targets <= s.index[-1])
+    ok &= (days.values - idx[np.clip(i0, 0, None)]) <= np.timedelta64(7, "D")
+    ret = np.where(ok, vals[np.clip(i1, 0, None)] / vals[np.clip(i0, 0, None)] - 1, np.nan)
+    ends = [s.index[j].date() if o else t.date() for j, o, t in zip(np.clip(i1, 0, None), ok, targets)]
+    return ends, ret
+
+
+def _daily_scheme_rows(tab: str, v: pd.Series, days: pd.DatetimeIndex, known_then: bool) -> pd.DataFrame:
+    """z, zone and BUY signal of one scheme on each day (last IR on / before the day)."""
+    v = v.dropna().sort_index()
+    mean = v.expanding(min_periods=2).mean() if known_then else pd.Series(v.mean(), index=v.index)
+    sd = v.expanding(min_periods=2).std() if known_then else pd.Series(v.std(), index=v.index)
+    x, m, s_ = v.to_numpy(float), mean.to_numpy(float), sd.to_numpy(float)
+    # BUY at level k = first day below m − k·sd since the IR was last at / above m (limit_signals rule)
+    buy = np.full(len(x), np.nan)
+    armed = {k: True for k in RANK_LEVELS}
+    for i in range(len(x)):
+        if np.isnan(m[i]) or np.isnan(s_[i]) or not s_[i]:
+            continue
+        if x[i] >= m[i]:
+            armed = {k: True for k in RANK_LEVELS}
+            continue
+        for k in RANK_LEVELS:
+            if armed[k] and x[i] < m[i] - k * s_[i]:
+                armed[k] = False
+                buy[i] = k                                    # deepest level crossed that day
+    z = (x - m) / s_
+    t = pd.DataFrame({"IR": x, "Scheme mean": m, "Scheme σ": s_, "z": z, "buy": buy, "IR date": v.index},
+                     index=v.index)
+    pos = np.searchsorted(t.index.values, days.values, side="right") - 1
+    out = t.iloc[np.clip(pos, 0, None)].copy()
+    out.index = days
+    fresh = (pos >= 0) & ((days.values - t.index.values[np.clip(pos, 0, None)]) <= np.timedelta64(FIND_STALE_DAYS, "D"))
+    out = out[fresh]
+    on_day = out["IR date"].values == out.index.values          # signal only on the day it fired
+    out["BUY signal"] = np.where(on_day & out["buy"].notna(),
+                                 ["BUY " + (f"{k:g}σ" if pd.notna(k) else "") for k in out["buy"]], "")
+    out["Scheme"] = tab
+    return out.drop(columns=["buy"])
+
+
+def build_daily_signal_excel(cats, d0, d1, known_then: bool, progress=None) -> bytes:
+    days = pd.bdate_range(pd.Timestamp(d0), pd.Timestamp(d1))
+    loaded = load_categories_ir(cats)
+    nav_wide, _, _ = load_regular_nav()
+    parts = []
+    for n_c, cat in enumerate(cats):
+        frames = loaded[cat][0]
+        bench = load_benchmark(cat)[0]
+        b_ret = {y: _fwd_returns(bench, days, y)[1] for y in FWD_YEARS}
+        rows = []
+        for tab, f in frames.items():
+            v = f["Information ratio"].dropna()
+            if len(v) < 2:
+                continue
+            r = _daily_scheme_rows(tab, v, days, known_then)
+            if r.empty:
+                continue
+            code = amfi_code(tab)
+            nav = (nav_wide[code].dropna().sort_index() if code in nav_wide.columns else pd.Series(dtype=float))
+            r["NAV on date"] = nav.reindex(r.index, method="ffill").to_numpy() if len(nav) else np.nan
+            pos = days.get_indexer(r.index)
+            for y in FWD_YEARS:
+                ends, ret = _fwd_returns(nav, r.index, y)
+                r[f"{y}Y end date"], r[f"Scheme {y}Y"] = ends, ret
+                r[f"Benchmark {y}Y"] = b_ret[y][pos]
+                r[f"Scheme − Bench {y}Y"] = r[f"Scheme {y}Y"] - r[f"Benchmark {y}Y"]
+            rows.append(r)
+        if progress:
+            progress((n_c + 1) / len(cats), f"{cat} done")
+        if not rows:
+            continue
+        c = pd.concat(rows)
+        c["Category"] = cat
+        c["Benchmark"] = BENCH_SHEETS.get(cat, ("", 0, ""))[2]
+        c = c.rename_axis("Date").reset_index()
+        c["Rank"] = c.groupby("Date")["z"].rank(method="min", ascending=True).astype(int)
+        c["Schemes ranked"] = c.groupby("Date")["Scheme"].transform("count")
+        parts.append(c)
+    if not parts:
+        raise ValueError("no IR data in that range")
+    df = pd.concat(parts, ignore_index=True)
+    df["Zone"] = [_zone(z) for z in df["z"]]
+    df["Scheme"] = [scheme_name(t) for t in df["Scheme"]]
+    df["Date"] = df["Date"].dt.date
+    df["IR date"] = pd.to_datetime(df["IR date"]).dt.date
+    cols = ["Date", "Category", "Scheme", "Rank", "Schemes ranked", "Zone", "z", "IR", "IR date", "Scheme mean",
+            "Scheme σ", "BUY signal", "Benchmark", "NAV on date"]
+    for y in FWD_YEARS:
+        cols += [f"{y}Y end date", f"Scheme {y}Y", f"Benchmark {y}Y", f"Scheme − Bench {y}Y"]
+    df = df[cols].rename(columns={"z": "z (σ from own mean)"}).sort_values(["Date", "Category", "Rank"])
+    buys = df[df["BUY signal"] != ""]
+    summary = []
+    for cat in cats:
+        for label, t in (("BUY 1σ", buys[buys["BUY signal"] == "BUY 1σ"]), ("BUY 2σ", buys[buys["BUY signal"] == "BUY 2σ"]),
+                         ("BUY 3σ", buys[buys["BUY signal"] == "BUY 3σ"]), ("Rank 1 every day", df[df["Rank"] == 1]),
+                         ("All schemes, all days", df)):
+            t = t[t["Category"] == cat]
+            row = {"Category": cat, "Group": label, "Rows": len(t)}
+            for y in FWD_YEARS:
+                row[f"Avg scheme {y}Y"] = t[f"Scheme {y}Y"].mean()
+                row[f"Avg benchmark {y}Y"] = t[f"Benchmark {y}Y"].mean()
+                row[f"Avg scheme − bench {y}Y"] = t[f"Scheme − Bench {y}Y"].mean()
+                row[f"% beat bench {y}Y"] = (t[f"Scheme − Bench {y}Y"].dropna() > 0).mean()
+            summary.append(row)
+    bio = io.BytesIO()
+    with pd.ExcelWriter(bio, engine="openpyxl") as xw:
+        pd.DataFrame(summary).to_excel(xw, sheet_name="Summary", index=False)
+        buys.to_excel(xw, sheet_name="BUY signals", index=False)
+        for cat in cats:                                    # one sheet per category (Excel row limit safe)
+            df[df["Category"] == cat].to_excel(xw, sheet_name=f"{PREFIX_OF_GROUP.get(cat, cat)} daily"[:31], index=False)
+        for ws in xw.book.worksheets:
+            ws.freeze_panes = "D2"
+            for col in ws.iter_cols(min_row=1, max_row=1):
+                h = str(col[0].value or "")
+                fmt = ("0.00%" if any(w in h for w in ("1Y", "2Y", "% beat")) and not h.endswith("date")
+                       else "dd-mm-yyyy" if h in ("Date", "IR date") or h.endswith("end date") else None)
+                ws.column_dimensions[col[0].column_letter].width = max(10, min(24, len(h) + 2))
+                if fmt:
+                    for cell in ws.iter_rows(min_row=2, min_col=col[0].column, max_col=col[0].column):
+                        cell[0].number_format = fmt
+    return bio.getvalue()
+
+
+def render_daily_excel():
+    with st.expander("⬇️ Download daily Excel: rank, BUY signal and forward returns for every day", expanded=False):
+        c1, c2, c3, c4 = st.columns([1.1, 1.1, 2.4, 1.8], vertical_alignment="bottom")
+        d0 = c1.date_input("From", value=pd.Timestamp("2018-01-01").date(), format="DD-MM-YYYY", key="mf_xl_from")
+        d1 = c2.date_input("To", value=pd.Timestamp("2026-12-09").date(), format="DD-MM-YYYY", key="mf_xl_to")
+        cats = c3.multiselect("Categories", IR_CATEGORIES, default=IR_CATEGORIES, key="mf_xl_cats",
+                              format_func=lambda c: f"{PREFIX_OF_GROUP.get(c, c)} · {c}")
+        lim = c4.selectbox("Mean and σ from", FIND_LIMITS, key="mf_xl_lim")
+        if st.button("Build Excel", type="primary", key="mf_xl_go"):
+            if not cats or d0 > d1:
+                note("Pick at least one category and a From date before the To date.", AMBER, "👆")
+                return
+            bar = st.progress(0.0, "Building...")
+            try:
+                st.session_state["mf_xl_bytes"] = build_daily_signal_excel(
+                    cats, d0, d1, lim == FIND_LIMITS[1], progress=lambda f, t: bar.progress(f, t))
+                st.session_state["mf_xl_name"] = f"mf_daily_rank_signals_{d0:%Y%m%d}_{d1:%Y%m%d}.xlsx"
+            except Exception as e:                           # noqa: BLE001
+                note(f"Couldn't build the Excel ({html.escape(str(e)[:200])}).", BAD, "⛔")
+            bar.empty()
+        if st.session_state.get("mf_xl_bytes"):
+            st.download_button("⬇️ Download Excel", st.session_state["mf_xl_bytes"],
+                               file_name=st.session_state["mf_xl_name"],
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               key="mf_xl_dl")
+        st.caption("Sheets: Summary (avg forward returns after BUY 1σ / 2σ / 3σ, after rank 1, and for all days), "
+                   "BUY signals (only the days a signal fired), and one daily sheet per category (every scheme on "
+                   "every weekday: rank, z, zone, BUY signal, 1Y / 2Y forward return vs benchmark).")
 
 
 def render_find_signal():
-    section("Find signal", "Pick a date: which Large / Mid / Small Cap schemes had a BUY or SELL signal from the "
-            "IR then, and at which std dev (σ)?", "🔎", EMERALD)
+    section("Scheme rank on a date", "Each scheme vs its OWN information-ratio mean and std dev (σ). The further "
+            "below its own mean (−3σ), the higher the rank. BUY when a scheme crosses below its x̄ − 1σ / 2σ / 3σ.",
+            "🏆", EMERALD)
     with st.form("mf_find_form", border=True):
-        c1, c2, c3 = st.columns([1.1, 2, 2.2], vertical_alignment="bottom")
+        c1, c2, c3, c4 = st.columns([1.1, 2.4, 1.8, 1.1], vertical_alignment="bottom")
         day = c1.date_input("📅 Date", value=LAST_DATE, max_value=max(LAST_DATE, pd.Timestamp.today().date()),
                             format="DD-MM-YYYY", key="mf_find_day")
         cats = c2.multiselect("Categories", IR_CATEGORIES, default=IR_CATEGORIES, key="mf_find_cats",
                               format_func=lambda c: f"{PREFIX_OF_GROUP.get(c, c)} · {c}")
-        levels = c3.multiselect("x̄ / std dev (σ) levels", FIND_LEVELS, default=CAT_SD_LEVELS, key="mf_find_levels",
-                                format_func=lambda k: "x̄ (mean)" if k == 0 else f"± {k:g}σ",
-                                help="x̄ = the IR crossed the mean (BUY below, SELL above) and hasn't come back; with x̄ picked "
-                                     "every scheme shows up (each is either below or above its mean). "
-                                     "± kσ = it crossed x̄ − kσ (BUY) or x̄ + kσ (SELL). Each scheme shows its "
-                                     "deepest level.")
-        c4, c5, c6, c7 = st.columns([1.5, 1.6, 1.4, 1.1], vertical_alignment="bottom")
-        show = c4.selectbox("Show signals", FIND_SHOW, key="mf_find_show",
-                            help="Active = generated on or before the date and the IR hasn't come back to x̄ since. "
-                                 "Generated on that date only = fired exactly that day.")
-        lim = c5.selectbox("x̄ and σ from", FIND_LIMITS, key="mf_find_lim",
-                           help="Whole history = same limits as the chart below (they already know the future). "
+        lim = c3.selectbox("Mean and σ from", FIND_LIMITS, key="mf_find_lim",
+                           help="Whole history = every IR value of the scheme (knows the future). "
                                 "Only data up to that date = what you would have known on that day.")
-        sig_day = c6.selectbox("Signal on", SIGNAL_DAYS, key="mf_find_sigday",
-                               help="Crosses the limit = the first day past it. Confirmed = the first day the IR "
-                                    "comes back inside the limit.")
-        go_ = c7.form_submit_button("🔎 Find signal", type="primary", width="stretch")
+        go_ = c4.form_submit_button("🏆 Rank", type="primary", width="stretch")
+        only_buy = st.checkbox("Only schemes with a BUY signal generated on the date",
+                               value=False, key="mf_find_onlybuy")
+    render_daily_excel()
     if go_:
         st.session_state["mf_find_run"] = True
     if not st.session_state.get("mf_find_run"):
-        st.caption("Pick a date and press **Find signal**.")
+        st.caption("Pick a date and press **Rank**.")
         return
-    if not cats or not levels:
-        note("Pick at least one category and one σ level.", AMBER, "👆")
+    if not cats:
+        note("Pick at least one category.", AMBER, "👆")
         return
 
-    rows, limits, problems = [], [], []
+    rows = []
     loaded = load_categories_ir(cats)
     for cat in cats:
         frames, errors, source = loaded[cat]
         if not frames:
-            problems.append(f"{cat}: couldn't load ({html.escape(str(next(iter(errors.values()), '')))})")
+            note(f"{cat}: couldn't load ({html.escape(str(next(iter(errors.values()), '')))})", BAD, "⛔")
             continue
-        r, xbar, sd = _find_in_category(cat, use_live(), day, tuple(sorted(levels)), lim == FIND_LIMITS[1],
-                                        sig_day == SIGNAL_DAYS[1], frames, tuple(sorted(frames)))
-        rows += r
-        limits.append((cat, xbar, sd))
-    for p_ in problems:
-        note(p_, BAD, "⛔")
+        rows += _rank_in_category(cat, use_live(), day, lim == FIND_LIMITS[1], frames, tuple(sorted(frames)))
     res = pd.DataFrame(rows)
-    if len(res) and show == FIND_SHOW[1]:
-        res = res[res["New that day"]]
     if res.empty:
-        note(f"No scheme had {'a new' if show == FIND_SHOW[1] else 'an active'} BUY / SELL signal on "
-             f"{day:%d %b %Y} at {', '.join(_lvl(k) for k in sorted(levels))}.", INDIGO, "🔎")
-    else:
-        res = res.sort_values(["Side", "Category", "σ level", "z (σ from x̄)"],
-                              ascending=[True, True, False, True]).reset_index(drop=True)
-        # 1-year return of every signal, from the Regular-Growth NAV workbook (matched by AMFI code)
-        nav_wide, nav_source, nav_err = load_regular_nav()
-        rets = []
-        for tab, fired in zip(res["Scheme"], res["Generated on"]):
-            code = amfi_code(tab)
-            rets.append(one_year_return(nav_wide[code], fired) if code in nav_wide.columns
-                        else {"Period": "NAV file not loaded" if nav_wide.empty else "not in NAV file"})
-        ret_cols = ["NAV on signal", "End date", "NAV at end", "1-yr return", "Period"]
-        rets = pd.DataFrame(rets, index=res.index).reindex(columns=ret_cols)    # columns exist even if all blank
-        rets["Period"] = rets["Period"].fillna("no NAV")
-        res = pd.concat([res, rets], axis=1)
-        full = res["Period"].eq(f"{RETURN_YEARS} year")
-        res["Signal right?"] = np.where(~full, "", np.where((res["Side"] == "BUY") == (res["1-yr return"] > 0),
-                                                            "✅", "❌"))
-        if nav_wide.empty:
-            note(f"Couldn't load the <a href='{REG_NAV_LINK}' target='_blank'>Regular-Growth NAV workbook</a> "
-                 f"({html.escape(str(nav_err))}), so the 1-year returns are blank.", BAD, "⛔")
-        elif nav_source == "saved":
-            note(f"The NAV workbook couldn't be reached ({html.escape(str(nav_err))}); the returns use the last "
-                 "copy downloaded.", AMBER, "⚠️")
-        n_buy, n_sell = int((res["Side"] == "BUY").sum()), int((res["Side"] == "SELL").sum())
-        kpi_row([dict(label="Date", value=f"{day:%d %b %Y}", icon="📅", accent=VIOLET),
-                 dict(label="BUY signals", value=f"{n_buy}", tone="good", icon="▲", accent=GOOD,
-                      delta=" · ".join(f"{PREFIX_OF_GROUP.get(c, c)} {int(((res['Side'] == 'BUY') & (res['Category'] == c)).sum())}"
-                                       for c in cats)),
-                 dict(label="SELL signals", value=f"{n_sell}", tone="bad", icon="▼", accent=BAD,
-                      delta=" · ".join(f"{PREFIX_OF_GROUP.get(c, c)} {int(((res['Side'] == 'SELL') & (res['Category'] == c)).sum())}"
-                                       for c in cats)),
-                 dict(label="New that day", value=f"{int(res['New that day'].sum())}", icon="🆕", accent=EMERALD)])
+        note(f"No scheme has IR data on {day:%d %b %Y}.", INDIGO, "🔎")
+        return
+    # rank inside each category: most negative z (deepest below its own mean) = rank 1
+    res["Rank"] = res.groupby("Category")["z (σ from own mean)"].rank(method="min", ascending=True).astype(int)
+    res = res.sort_values(["Category", "Rank"]).reset_index(drop=True)
+    if only_buy:
+        res = res[res["BUY signal"] != ""].reset_index(drop=True)
+        if res.empty:
+            note(f"No scheme generated a BUY signal on {day:%d %b %Y}.",
+                 INDIGO, "🔎")
+            return
 
-        def _avg(side):
-            r_ = res.loc[full & res["Side"].eq(side), "1-yr return"].dropna()
-            right = res.loc[full & res["Side"].eq(side), "Signal right?"].eq("✅")
-            return (f"{r_.mean():+.1%}" if len(r_) else "—",
-                    f"{len(r_)} with a full year · {right.mean():.0%} right" if len(r_) else "no full year yet")
-        b_val, b_sub = _avg("BUY")
-        s_val, s_sub = _avg("SELL")
-        kpi_row([dict(label="Avg 1-yr return after BUY", value=b_val, icon="▲", accent=GOOD, delta=b_sub,
-                      tone="good" if b_val.startswith("+") else "bad" if b_val.startswith("-") else "neutral"),
-                 dict(label="Avg 1-yr return after SELL", value=s_val, icon="▼", accent=BAD, delta=s_sub,
-                      tone="good" if s_val.startswith("-") else "bad" if s_val.startswith("+") else "neutral")])
-        view = res.drop(columns=["Side", "σ level", "Signal"]).copy()
-        view.insert(0, "Signal", [("▲ " if s_ == "BUY" else "▼ ") + x for s_, x in zip(res["Side"], res["Signal"])])
-        view["Scheme"] = [scheme_name(t) for t in res["Scheme"]]
-        view["New that day"] = ["🆕 yes" if x else "" for x in res["New that day"]]
-        with panel():
-            first = ["Signal", "Category", "Scheme", "Generated on", "1-yr return", "Period", "Signal right?",
-                     "NAV on signal", "End date", "NAV at end"]
-            view = view[first + [c for c in view.columns if c not in first]]
-            st.dataframe(
-                view.style.format({"IR on date": "{:.2f}", "z (σ from x̄)": "{:+.2f}", "Limit": "{:.2f}",
-                                   "IR when generated": "{:.2f}", "1-yr return": "{:+.2%}",
-                                   "NAV on signal": "{:.4f}", "NAV at end": "{:.4f}"}, na_rep="—")
-                .map(lambda s_: f"color:{_BUY_C};font-weight:700" if "BUY" in str(s_)
-                     else f"color:{_SELL_C};font-weight:700" if "SELL" in str(s_) else "", subset=["Signal"])
-                .map(lambda r_: "" if pd.isna(r_) else f"color:{GOOD if r_ > 0 else BAD};font-weight:700",
-                     subset=["1-yr return"]),
-                hide_index=True, width="stretch",
-                column_config={"Generated on": st.column_config.DateColumn(format="DD-MM-YYYY"),
-                               "End date": st.column_config.DateColumn(format="DD-MM-YYYY"),
-                               "IR date": st.column_config.DateColumn(format="DD-MM-YYYY")})
-            st.caption(f"1-yr return = Regular-Growth NAV on the day the signal was generated → NAV {RETURN_YEARS} "
-                       f"year later (last NAV on or before each day), from the <{REG_NAV_LINK}> workbook. "
-                       "“so far” = the year isn't over yet: return up to the latest NAV. ✅ = BUY followed by a "
-                       "rise / SELL followed by a fall over the full year.")
-        st.download_button("⬇️  Download (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"mf_signals_{day:%Y%m%d}.csv", mime="text/csv", key="mf_find_dl")
-    if limits:
-        st.caption("Limits used: " + " · ".join(
-            f"{PREFIX_OF_GROUP.get(c, c)} x̄ {xb:.1f}, σ {sd_:.1f}" for c, xb, sd_ in limits if pd.notna(xb))
-            + f". “IR on date” is the last value on or before {day:%d %b %Y}; schemes with no IR in the "
-            f"{FIND_STALE_DAYS} days before are skipped.")
+    # FORWARD returns from the picked date: scheme (Regular-Growth NAV) vs its category benchmark index
+    nav_wide, nav_source, nav_err = load_regular_nav()
+    bench = {c: load_benchmark(c) for c in res["Category"].unique()}
+    for c, (bs, berr) in bench.items():
+        if berr:
+            note(f"{c} benchmark: {html.escape(berr)}.", AMBER if len(bs) else BAD, "⚠️" if len(bs) else "⛔")
+    if nav_wide.empty:
+        note(f"Couldn't load the <a href='{REG_NAV_LINK}' target='_blank'>Regular-Growth NAV workbook</a> "
+             f"({html.escape(str(nav_err))}), so the scheme returns are blank.", BAD, "⛔")
+    elif nav_source == "saved":
+        note(f"The NAV workbook couldn't be reached ({html.escape(str(nav_err))}); the returns use the last "
+             "copy downloaded.", AMBER, "⚠️")
+    start = pd.Timestamp(day)
+    navs = [nav_wide[amfi_code(t)].dropna().sort_index() if amfi_code(t) in nav_wide.columns
+            else pd.Series(dtype=float) for t in res["Scheme"]]
+    res["NAV on date"] = [nv.asof(start) if len(nv) and nv.index[0] <= start else np.nan for nv in navs]
+    for y in FWD_YEARS:
+        res[f"{y}Y end date"] = [forward_end_date(nv, start, y) for nv in navs]
+        res[f"Scheme {y}Y"] = [forward_return_from(nv, start, y) for nv in navs]
+        res[f"Benchmark {y}Y"] = [forward_return_from(bench[c][0], start, y) for c in res["Category"]]
+        res[f"Scheme − Bench {y}Y"] = res[f"Scheme {y}Y"] - res[f"Benchmark {y}Y"]
+
+    buys = res[res["BUY signal"] != ""]
+    tiles = [dict(label="Date", value=f"{day:%d %b %Y}", icon="📅", accent=VIOLET),
+             dict(label="Schemes ranked", value=f"{len(res)}", icon="🏆", accent=INDIGO,
+                  delta=" · ".join(f"{PREFIX_OF_GROUP.get(c, c)} {int((res['Category'] == c).sum())}" for c in cats)),
+             dict(label="BUY signals on the date", value=f"{len(buys)}", tone="good",
+                  icon="▲", accent=GOOD,
+                  delta=" · ".join(f"{k} {int((buys['BUY signal'] == f'BUY {k}').sum())}"
+                                   for k in (f"{x:g}σ" for x in RANK_LEVELS)))]
+    kpi_row(tiles)
+    tiles = []
+    for y in FWD_YEARS:
+        for label, t in (("top 3 ranked", res[res["Rank"] <= 3]), ("BUY signals", buys)):
+            r_, b_ = t[f"Scheme {y}Y"].dropna(), t[f"Benchmark {y}Y"].dropna()
+            val = f"{r_.mean():+.1%}" if len(r_) else "—"
+            tiles.append(dict(label=f"Avg {y}-yr forward return · {label}", value=val, icon="▲", accent=GOOD,
+                              delta=(f"{len(r_)} schemes · benchmark " + (f"{b_.mean():+.1%}" if len(b_) else "—"))
+                              if len(r_)
+                              else ("none" if t.empty else f"{y}-yr not over yet"),
+                              tone="good" if val.startswith("+") else "bad" if val.startswith("-") else "neutral"))
+    kpi_row(tiles)
+
+    view = pd.DataFrame({
+        "Rank": res["Rank"], "Category": res["Category"],
+        "Scheme": [scheme_name(t) for t in res["Scheme"]],
+        "Zone": res["Zone"], "z (σ from own mean)": res["z (σ from own mean)"],
+        "IR on date": res["IR on date"], "Scheme mean": res["Scheme mean"],
+        "−1σ": res["−1σ"], "−2σ": res["−2σ"], "−3σ": res["−3σ"],
+        "BUY signal": ["▲ " + b if b else "" for b in res["BUY signal"]], "Generated on": [f"{d:%d-%m-%Y}" if d is not None and pd.notna(d) else "" for d in res["Generated on"]],
+        "Benchmark": [BENCH_SHEETS.get(c, ("", 0, "—"))[2] for c in res["Category"]],
+        "NAV on date": res["NAV on date"],
+    })
+    pct_cols = []
+    for y in FWD_YEARS:
+        view[f"{y}Y end date"] = res[f"{y}Y end date"]
+        for c in (f"Scheme {y}Y", f"Benchmark {y}Y", f"Scheme − Bench {y}Y"):
+            view[c] = res[c]
+            pct_cols.append(c)
+    zone_col = lambda z: ("" if not str(z).startswith("below") else
+                          f"color:{_BUY_C};font-weight:700") if "above" not in str(z) else f"color:{_SELL_C}"
+    with panel():
+        st.dataframe(
+            view.style.format({"z (σ from own mean)": "{:+.2f}", "IR on date": "{:.2f}", "Scheme mean": "{:.2f}",
+                               "−1σ": "{:.2f}", "−2σ": "{:.2f}", "−3σ": "{:.2f}", "NAV on date": "{:.4f}",
+                               **{c: "{:+.2%}" for c in pct_cols}}, na_rep="—")
+            .map(lambda s_: f"color:{_BUY_C};font-weight:700" if s_ else "", subset=["BUY signal"])
+            .map(zone_col, subset=["Zone"])
+            .map(lambda r_: "" if pd.isna(r_) else f"color:{GOOD if r_ > 0 else BAD};font-weight:700",
+                 subset=pct_cols),
+            hide_index=True, width="stretch",
+            column_config={**{f"{y}Y end date": st.column_config.DateColumn(format="DD-MM-YYYY")
+                              for y in FWD_YEARS}})
+        st.caption(f"Rank inside each category by z = (IR on date − scheme's own mean) ÷ scheme's own σ: the most "
+                   f"negative z (e.g. below −3σ) is rank 1, the most positive (above +3σ) is last. "
+                   f"BUY = the scheme's IR crossed below its own x̄ − 1σ / 2σ / 3σ ON {day:%d-%m-%Y} "
+                   "(the last trading day on or before it; deepest level shown). Forward returns from {day:%d-%m-%Y}; "
+                   "“—” = that date hasn't come yet.")
+    st.download_button("⬇️  Download (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"mf_scheme_rank_{day:%Y%m%d}.csv", mime="text/csv", key="mf_find_dl")
 
 
 def render_category_signals():
